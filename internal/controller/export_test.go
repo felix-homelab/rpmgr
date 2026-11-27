@@ -201,3 +201,8 @@ func OnBackupStep(t testing.TB, f func(step, dir string)) {
 	backupHook = f
 	t.Cleanup(func() { backupHook = func(string, string) {} })
 }
+
+// RotationStatusOf is rotationStatus on a database, for tests that have no boot file.
+func RotationStatusOf(ctx context.Context, db *store.DB, now time.Time) (RotationStatus, error) {
+	return rotationStatus(ctx, db, now)
+}
