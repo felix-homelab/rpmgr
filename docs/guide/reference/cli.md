@@ -589,7 +589,7 @@ rpmgr restore <command>
 | `--dns-disabled` |  | set every managed DNS zone to disabled instead of held, for a copy that must never touch production DNS |
 | `--in string` |  | the archive of rpmgr backup (required) |
 | `--replaces string` |  | the boot file, or SQLite file, of the database a restore into a new PostgreSQL database replaces: the restore refuses while a controller holds its lock; without it, stop every controller yourself first |
-| `--revocation-log value` |  | the revocation-log sink directory, or a replica's revocations.log; repeat for each (default the state directory's revocations.log; required for a restore into PostgreSQL) |
+| `--revocation-log value` |  | the revocation-log sink, a directory or an s3://\<bucket>/\<prefix> URL read with the boot file's revocation_log.s3, or a replica's revocations.log; repeat for each (default the state directory's revocations.log; required for a restore into PostgreSQL) |
 | `--stage-dir string` |  | where the restore does its SQLite work: a directory you own with mode 0700 that no one else can write (default a new private directory under the temporary one); the root updater passes /var/lib/rpmgr-update/restore |
 
 ## rpmgr restore confirm

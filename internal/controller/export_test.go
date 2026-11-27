@@ -206,3 +206,5 @@ func OnBackupStep(t testing.TB, f func(step, dir string)) {
 func RotationStatusOf(ctx context.Context, db *store.DB, now time.Time) (RotationStatus, error) {
 	return rotationStatus(ctx, db, now)
 }
+
+var ReadSource = readSource
