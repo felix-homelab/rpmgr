@@ -10,3 +10,10 @@ func SetMaxListPages(t testing.TB, n int) {
 	maxListPages = n
 	t.Cleanup(func() { maxListPages = old })
 }
+
+// SetVersionPage shortens the page of a listing of versions for one test.
+func SetVersionPage(t testing.TB, n int) {
+	old := versionPage
+	versionPage = n
+	t.Cleanup(func() { versionPage = old })
+}
