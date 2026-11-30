@@ -152,7 +152,10 @@ for an export that spans it: the new root's pin verifies only what was signed un
 After a root was replaced as compromised ([PKI](pki.md#the-root-if-it-leaked)) nothing links the two
 roots: an export made after it leaves out the checkpoints of the old root and verifies with the **new**
 pin; it proves the entries link and the new key's checkpoints match them, as of the replacement, and
-nothing about the omitted ones. An export made before the replacement verifies with the old pin. A failure says at which entry and exits 1. Entries after the newest
+nothing about the omitted ones. An export made before the replacement verifies with the old pin. If retention had cut the chain
+before the replacement, the export starts after the new key's checkpoint and proves nothing of what is
+before it. A chain that did not verify when the root was replaced is not anchored, and its export does not
+verify with the new pin. A failure says at which entry and exits 1. Entries after the newest
 checkpoint are reported as not yet anchored. An export proves the chain as of its newest
 checkpoint: a cut-off file is found only if its end no longer matches its header, so compare the
 newest checkpoint with a copy you keep elsewhere, such as `audit-checkpoints.log` in a backup.

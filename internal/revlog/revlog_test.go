@@ -221,3 +221,30 @@ func TestRootMarkerKinds(t *testing.T) {
 		t.Fatalf("read %d entries, %v", len(got), err)
 	}
 }
+
+// ReadPrefix returns the entries that verify before a broken line, with the error; Read returns none then.
+func TestReadPrefix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	l, err := revlog.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := l.Append(revlog.Entry{Kind: revlog.RootDropped, Subject: strings.Repeat("ab", 32)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("garbage\n")
+	_ = f.Close()
+	got, err := revlog.ReadPrefix(path)
+	if !errors.Is(err, revlog.ErrBroken) || len(got) != 2 {
+		t.Fatalf("ReadPrefix: %d entries, %v", len(got), err)
+	}
+	if all, err := revlog.Read(path); err == nil || all != nil {
+		t.Fatalf("Read of a broken log: %v, %v", all, err)
+	}
+}

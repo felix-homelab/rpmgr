@@ -3584,7 +3584,8 @@ func init() {
 			return nil
 		}
 	}()
-	rootcompromise.Policy = privacy.NewPolicies(schema.RootCompromise{})
+	rootcompromiseMixin := schema.RootCompromise{}.Mixin()
+	rootcompromise.Policy = privacy.NewPolicies(rootcompromiseMixin[0], schema.RootCompromise{})
 	rootcompromise.Hooks[0] = func(next ent.Mutator) ent.Mutator {
 		return ent.MutateFunc(func(ctx context.Context, m ent.Mutation) (ent.Value, error) {
 			if err := rootcompromise.Policy.EvalMutation(ctx, m); err != nil {
@@ -3593,6 +3594,11 @@ func init() {
 			return next.Mutate(ctx, m)
 		})
 	}
+	rootcompromiseMixinHooks0 := rootcompromiseMixin[0].Hooks()
+
+	rootcompromise.Hooks[1] = rootcompromiseMixinHooks0[0]
+	rootcompromiseMixinInters0 := rootcompromiseMixin[0].Interceptors()
+	rootcompromise.Interceptors[0] = rootcompromiseMixinInters0[0]
 	rootcompromiseFields := schema.RootCompromise{}.Fields()
 	_ = rootcompromiseFields
 	// rootcompromiseDescChain is the schema descriptor for chain field.

@@ -1550,8 +1550,11 @@ Each runbook: **symptoms → steps → done when**.
   Backups from before the command trust the old root: a restore of one **refuses** and changes
   nothing, because the revocation log's `root_compromised` marker names a root that is active in
   it; use a backup taken after the command ([04](04-security.md#root-compromise)). Take one at once.
-  The refusal reads this host's own `revocations.log` whatever `--revocation-log` names, but a
-  restore on another host that has none of the log cannot know: **destroy the backups from before the
+  The refusal reads this host's own `revocations.log` whatever `--revocation-log` names. If that
+  log exists but cannot be read or verified, the restore reads the markers of the part that
+  verifies and **stops** when none of them refuses, with nothing replaced: repair the log, or move
+  it aside on purpose, which is your explicit choice to restore without knowing of the root changes
+  since the backup. A restore on another host that has none of the log cannot know: **destroy the backups from before the
   command**, as for a drop. Audit checkpoints signed before the command count only below the entry
   that records it; an export made after it verifies with the new pin alone
   ([04](04-security.md#root-compromise)).

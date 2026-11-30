@@ -213,12 +213,15 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	res := RestoreResult{TrustDomain: a.info.TrustDomain, Backup: a.info.Created, OldEpoch: a.info.DBEpoch, Review: review}
 	// This host's own log counts for the markers of a root change whichever sources were given: a marker not
 	// shipped to a sink yet is in it, and an archive older than it must be refused all the same.
-	markers, err := localRootMarkers(staged(localLog))
-	if err != nil {
-		res.Review = append(res.Review, "this host's revocations.log cannot be read for the markers of a root change: "+err.Error())
-	}
+	markers, localErr := localRootMarkers(staged(localLog))
 	if err := prepare(ctx, staged(live[0]), staged(BackupRevocations), a.info, newer, markers, o.Now, o.DNSDisabled, &res); err != nil {
 		return RestoreResult{}, err
+	}
+
+	// A local log that exists and cannot be read or verified is not guessed around: the markers of its verified
+	// part were held against the archive above, and the restore stops here, with nothing replaced.
+	if localErr != nil {
+		return RestoreResult{}, fmt.Errorf("%w: %w", ErrLocalLogBroken, localErr)
 	}
 
 	// The finished files are copied into temporary names inside the root, then the live ones are
@@ -849,15 +852,18 @@ func refuseOlderArchive(ctx context.Context, db *store.DB, markers []revlog.Entr
 	return nil
 }
 
-// localRootMarkers reads the markers of a root change from the host's own revocation log, staged at path; a host
-// with no log has none.
+// ErrLocalLogBroken is returned by Restore when this host's revocations.log exists but cannot be read or verified:
+// the markers of a root change in it cannot be trusted to be complete. Repair the log, or move it aside on purpose,
+// which is the operator's explicit choice to restore without knowing of the root changes since the backup
+// (docs/10-operations.md, "Backup and restore").
+var ErrLocalLogBroken = errors.New("controller: this host's revocations.log cannot be read or verified; repair it, or move it aside on purpose to restore without it")
+
+// localRootMarkers reads the markers of a root change from the host's own revocation log, staged at path: those of
+// the verified part, and the error that stopped the read, if any. A host with no log has none.
 func localRootMarkers(path string) ([]revlog.Entry, error) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	all, err := revlog.Read(path)
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(all, func(e revlog.Entry) bool { _, ok := rootChangeStatus[e.Kind]; return !ok }), nil
+	all, err := revlog.ReadPrefix(path)
+	return slices.DeleteFunc(all, func(e revlog.Entry) bool { _, ok := rootChangeStatus[e.Kind]; return !ok }), err
 }

@@ -219,6 +219,16 @@ func tail(f *os.File) (*Entry, int64, error) {
 // numbers from 1 without gaps, each entry's hash, and each link to the previous entry. An
 // incomplete last line, which an interrupted append leaves, is ignored.
 func Read(path string) ([]Entry, error) {
+	out, err := ReadPrefix(path)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReadPrefix is Read that also returns, with the error, the entries before the first line that does not
+// verify, so that a caller can use what is proven when a log is broken further on.
+func ReadPrefix(path string) ([]Entry, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the configured state directory or a restore's input
 	if err != nil {
 		return nil, err
@@ -233,25 +243,25 @@ func Read(path string) ([]Entry, error) {
 			return out, nil // a line without its newline was never acknowledged
 		}
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		var e Entry
 		if err := json.Unmarshal(line, &e); err != nil {
-			return nil, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
+			return out, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
 		}
 		h, err := e.hash()
 		switch {
 		case err != nil:
-			return nil, err
+			return out, err
 		case e.Seq != uint64(n): //nolint:gosec // G115: n counts from 1
-			return nil, fmt.Errorf("%w: line %d has sequence number %d", ErrBroken, n, e.Seq)
+			return out, fmt.Errorf("%w: line %d has sequence number %d", ErrBroken, n, e.Seq)
 		case e.Prev != prev:
-			return nil, fmt.Errorf("%w: line %d does not follow line %d", ErrBroken, n, n-1)
+			return out, fmt.Errorf("%w: line %d does not follow line %d", ErrBroken, n, n-1)
 		case e.Hash != h:
-			return nil, fmt.Errorf("%w: line %d was altered", ErrBroken, n)
+			return out, fmt.Errorf("%w: line %d was altered", ErrBroken, n)
 		}
 		if err := e.check(); err != nil {
-			return nil, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
+			return out, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
 		}
 		prev = e.Hash
 		out = append(out, e)

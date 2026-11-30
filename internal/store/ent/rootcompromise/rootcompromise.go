@@ -51,8 +51,9 @@ func ValidColumn(column string) bool {
 //
 //	import _ "github.com/felix-homelab/rpmgr/internal/store/ent/runtime"
 var (
-	Hooks  [1]ent.Hook
-	Policy ent.Policy
+	Hooks        [2]ent.Hook
+	Interceptors [1]ent.Interceptor
+	Policy       ent.Policy
 	// ChainValidator is a validator for the "chain" field. It is called by the builders before save.
 	ChainValidator func(string) error
 	// RootHashValidator is a validator for the "root_hash" field. It is called by the builders before save.

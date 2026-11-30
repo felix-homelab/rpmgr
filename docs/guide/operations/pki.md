@@ -337,7 +337,8 @@ stops with the gateways. Plan for that outage
 
 A backup taken before the replacement is refused by `rpmgr restore` on this host, because it would
 bring the compromised root back; a restore on another host that has none of this host's
-`revocations.log` cannot know, so **destroy the backups from before the replacement**. Restore a
+`revocations.log` cannot know, so **destroy the backups from before the replacement**. If this host's log
+is damaged, the restore stops and says so: repair it, or move it aside on purpose. Restore a
 later one, and take a backup now
 ([Backup and restore](backup-and-restore.md#the-revocation-log-sink)). Keep the controller's
 database and its KEK, which protects the CA's keys, apart and backed up.

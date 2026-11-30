@@ -165,6 +165,9 @@ func (RootCompromise) Annotations() []schema.Annotation {
 	return []schema.Annotation{entsql.Annotation{Table: "root_compromises"}}
 }
 
+// Mixin makes root compromises usable in the system scope only.
+func (RootCompromise) Mixin() []ent.Mixin { return []ent.Mixin{SystemMixin{}} }
+
 // Fields of a root compromise; chain is an org ID or "instance", root_hash the SHA-256 of the root's public key.
 func (RootCompromise) Fields() []ent.Field {
 	return []ent.Field{

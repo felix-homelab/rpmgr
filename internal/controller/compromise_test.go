@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -506,4 +507,97 @@ func TestReplaceCompromisedRoot_AfterARotationAndDrop(t *testing.T) {
 		t.Fatalf("the premise: %v", status)
 	}
 	replacedAt(t, h, 2)
+}
+
+// A local revocations.log that cannot be read or verified is not guessed around: the markers of the part that
+// verifies still refuse an older archive; with none in that part the restore stops with an error that says what to
+// do, changes nothing, and goes ahead only when the operator moves the log aside on purpose.
+func TestReplaceCompromisedRoot_RestoreWithABrokenLocalLog(t *testing.T) {
+	ctx := context.Background()
+	h, _ := initHost(t)
+	before := backupOf(t, h)
+	if _, err := controller.ReplaceCompromisedRoot(ctx, compromiseOpts(h, filepath.Join(t.TempDir(), "tokens"))); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(filepath.Dir(h.db), "revocations.log")
+	good, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := compromiseState(t, h)
+	// Broken after the markers: they are read from the verified part.
+	if err := os.WriteFile(logPath, append(slices.Clone(good), []byte("{\"seq\": 99, not json\n")...), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controller.Restore(ctx, controller.RestoreOptions{ConfigPath: h.cfg, Archive: before}); !errors.Is(err, controller.ErrOlderThanRootChange) {
+		t.Fatalf("a restore with a log broken after the marker = %v", err)
+	}
+	// Broken before any marker: nothing to read.
+	if err := os.WriteFile(logPath, []byte("not a revocation log\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	_, err = controller.Restore(ctx, controller.RestoreOptions{ConfigPath: h.cfg, Archive: before})
+	if !errors.Is(err, controller.ErrLocalLogBroken) || !strings.Contains(err.Error(), "move it aside") || strings.Count(err.Error(), "line 1") != 1 {
+		t.Fatalf("a restore with an unreadable local log = %v", err)
+	}
+	if got := compromiseState(t, h); got != state {
+		t.Fatal("the refused restore changed the state")
+	}
+	// The operator's explicit choice.
+	if err := os.Rename(logPath, logPath+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controller.Restore(ctx, controller.RestoreOptions{ConfigPath: h.cfg, Archive: before}); err != nil {
+		t.Fatalf("a restore with the log moved aside: %v", err)
+	}
+}
+
+// A chain that does not verify before the replacement is not anchored by it: the replacement goes on, the entry of
+// the chain says so, the result warns, and only the chains that verify get a checkpoint of the new key.
+func TestReplaceCompromisedRoot_DoesNotAnchorABrokenChain(t *testing.T) {
+	ctx := context.Background()
+	h, _ := initHost(t)
+	f := seedFleet(t, h)
+	seedAudit(t, h, f.org)
+	db, err := store.OpenSQLite(ctx, h.db, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	sys := storetest.SystemCtx(t)
+	if r, err := db.Writer.ExecContext(ctx, "UPDATE audit_log SET action = 'session.logout' WHERE org_id = $1", f.org); err != nil {
+		t.Fatal(err)
+	} else if n, _ := r.RowsAffected(); n != 1 {
+		t.Fatalf("%d entries altered", n)
+	}
+	res, err := controller.ReplaceCompromisedRoot(ctx, compromiseOpts(h, filepath.Join(t.TempDir(), "tokens")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], f.org) || !strings.Contains(res.Warnings[0], "did not verify") {
+		t.Fatalf("warnings %q", res.Warnings)
+	}
+	for _, e := range db.Client().AuditEntry.Query().Where(auditentry.Action(audit.ActionRootCompromised)).AllX(sys) {
+		broken := e.OrgID != nil && *e.OrgID == f.org
+		if strings.Contains(e.Reason, "DID NOT VERIFY") != broken {
+			t.Errorf("the entry of chain %v says %q", e.OrgID, e.Reason)
+		}
+	}
+	for _, rc := range db.Client().RootCompromise.Query().AllX(sys) {
+		org := ""
+		if rc.Chain != audit.InstanceChain {
+			org = rc.Chain
+		}
+		var cps []audit.Checkpoint
+		if err := store.ReadTx(sys, db, func(tx *ent.Tx, _ store.Revision) error {
+			var err error
+			cps, err = audit.CheckpointsAfter(sys, tx, org, rc.Seq-1, 10)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := len(cps), map[bool]int{true: 0, false: 1}[rc.Chain == f.org]; got != want {
+			t.Errorf("chain %s: %d checkpoints at its entry, want %d", rc.Chain, got, want)
+		}
+	}
 }

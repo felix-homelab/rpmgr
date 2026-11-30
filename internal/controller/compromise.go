@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,6 +121,13 @@ func ReplaceCompromisedRoot(ctx context.Context, o CompromiseOptions) (Compromis
 	if err := fault("planned", o.TokensOut); err != nil {
 		return res, err
 	}
+	// Every audit chain is verified before the replacement signs an anchor over it: a chain that does not verify is
+	// not blessed with a checkpoint of the new key. The replacement goes on, which an emergency needs, records the
+	// chain's entry and cutoff, and says so loudly.
+	broken, err := brokenAuditChains(sys, db)
+	if err != nil {
+		return res, err
+	}
 	var cps []audit.Checkpoint
 	var created, marked bool
 	newHash := pki.PublicKeyHash(plan.NewRoot().RawSubjectPublicKeyInfo)
@@ -147,7 +156,7 @@ func ReplaceCompromisedRoot(ctx context.Context, o CompromiseOptions) (Compromis
 		if err := fault("written", o.TokensOut); err != nil {
 			return nil, err
 		}
-		if cps, err = anchorAuditChains(sys, tx, plan, now, res); err != nil {
+		if cps, err = anchorAuditChains(sys, tx, plan, now, res, broken); err != nil {
 			return nil, err
 		}
 		if err := fault("before-marker", o.TokensOut); err != nil {
@@ -182,7 +191,11 @@ func ReplaceCompromisedRoot(ctx context.Context, o CompromiseOptions) (Compromis
 		return CompromiseResult{}, err
 	}
 	res.Pin = pki.RootPin(plan.NewRoot())
-	res.Warnings = appendCheckpointLog(filepath.Join(filepath.Dir(cfg.Database.DSN), BackupCheckpoints), cps)
+	for _, chain := range slices.Sorted(maps.Keys(broken)) {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("the audit chain %s did not verify before the replacement (%s): no checkpoint of the new key anchors it, "+
+			"and an export of it will not verify with the new pin; the audit entry of the replacement says so", chain, broken[chain]))
+	}
+	res.Warnings = append(res.Warnings, appendCheckpointLog(filepath.Join(filepath.Dir(cfg.Database.DSN), BackupCheckpoints), cps)...)
 	return res, nil
 }
 
@@ -235,7 +248,7 @@ func mintReEnrollment(ctx context.Context, tx *ent.Tx, ttl time.Duration, now ti
 // chain, and signs a checkpoint of each with the new key. The seq of an entry is the cutoff that the
 // checkpoints under the replaced roots are held to (audit.Compromise), and the new checkpoint covers
 // everything up to it, so that history before the replacement stays anchored under a key that did not leak.
-func anchorAuditChains(ctx context.Context, tx *ent.Tx, plan *castore.CompromisePlan, now time.Time, res CompromiseResult) ([]audit.Checkpoint, error) {
+func anchorAuditChains(ctx context.Context, tx *ent.Tx, plan *castore.CompromisePlan, now time.Time, res CompromiseResult, broken map[string]string) ([]audit.Checkpoint, error) {
 	heads, err := audit.Heads(ctx, tx)
 	if err != nil {
 		return nil, err
@@ -249,11 +262,18 @@ func anchorAuditChains(ctx context.Context, tx *ent.Tx, plan *castore.Compromise
 	reason := fmt.Sprintf("the root was replaced as compromised: %d CA keys ended, %d certificates revoked, %d unused enrollment tokens invalidated",
 		res.Keys, res.Certificates, res.InvalidatedTokens)
 	for _, org := range orgs {
-		if _, err := audit.AnchorCompromise(ctx, tx, org, plan.Replaced(), reason); err != nil {
+		why := reason
+		if b, ok := broken[chainName(org)]; ok {
+			why += "; THIS CHAIN DID NOT VERIFY BEFORE THE REPLACEMENT (" + b + "), so no checkpoint of the new key anchors it"
+		}
+		if _, err := audit.AnchorCompromise(ctx, tx, org, plan.Replaced(), why); err != nil {
 			return nil, err
 		}
 	}
-	return audit.WriteCheckpoints(ctx, tx, plan.AuditSigner(), now, audit.Pending)
+	return audit.WriteCheckpoints(ctx, tx, plan.AuditSigner(), now, func(h audit.Head, last *audit.Checkpoint) bool {
+		_, bad := broken[h.Chain]
+		return !bad && audit.Pending(h, last)
+	})
 }
 
 // appendCheckpointLog adds the checkpoints to the local log after the commit; a failure is a warning, as the
@@ -327,4 +347,37 @@ func notEnrolledAgain(ctx context.Context, db *store.DB, now time.Time) (string,
 	}
 	return fmt.Sprintf("the root was replaced as compromised%s and %d connector(s) and gateway(s) have not enrolled again: %s%s", since, len(waiting),
 		strings.Join(shown, ", "), more), nil
+}
+
+// chainName is the name of the audit chain of an org, "instance" for none.
+func chainName(org string) string {
+	if org == "" {
+		return audit.InstanceChain
+	}
+	return org
+}
+
+// brokenAuditChains verifies every audit chain with the CA as it is now, before the replacement, and returns
+// why each that does not verify does not, by chain name.
+func brokenAuditChains(sys context.Context, db *store.DB) (map[string]string, error) {
+	signers, inters, roots, err := castore.SignerCertificates(sys, db, pki.PurposeAuditCheckpoint)
+	if err != nil {
+		return nil, err
+	}
+	trust := audit.Trust{Root: roots[0], Roots: roots, Intermediates: inters, Signers: signers}
+	var heads map[string]int64
+	if err := store.ReadTx(sys, db, func(tx *ent.Tx, _ store.Revision) error {
+		var err error
+		heads, err = audit.Heads(sys, tx)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	broken := map[string]string{}
+	for chain := range heads {
+		if _, _, err := audit.VerifyChain(sys, db, audit.OrgOf(chain), trust); err != nil {
+			broken[chain] = err.Error()
+		}
+	}
+	return broken, nil
 }

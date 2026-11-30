@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/felix-homelab/rpmgr/internal/authz"
@@ -123,7 +125,20 @@ func Export(ctx context.Context, db *store.DB, orgID string, trust Trust, now ti
 		if trust, err = trust.WithCompromises(ctx, tx); err != nil {
 			return err
 		}
-		cps = trust.withoutReplaced(cps, chainOf(orgID), first)
+		entryHash := func(seq int64) ([]byte, bool) {
+			r, err := tx.QueryContext(ctx, "SELECT hash FROM audit_log WHERE "+where+" AND seq = $"+strconv.Itoa(len(args)+1), append(slices.Clone(args), seq)...)
+			if err != nil {
+				return nil, false
+			}
+			var h []byte
+			ok, err := scanFirst(r, &h)
+			return h, ok && err == nil
+		}
+		cps, start := trust.withoutReplaced(cps, chainOf(orgID), first, entryHash)
+		after := "" // an export that starts after the anchor leaves out the entries before it
+		if start > 0 {
+			after = " AND seq > " + strconv.FormatInt(start, 10)
+		}
 		h := ExportHeader{Type: LineHeader, Format: ExportFormat, Chain: chainOf(orgID), Exported: now.UTC(),
 			Intermediates: raws(trust.Intermediates...), Signers: raws(trust.Signers...)}
 		if trust.Root != nil {
@@ -134,6 +149,9 @@ func Export(ctx context.Context, db *store.DB, orgID string, trust Trust, now ti
 		}
 		if first != nil {
 			h.FirstSeq, h.LastSeq = *first, *last
+			if start > 0 {
+				h.FirstSeq = start + 1
+			}
 		}
 		if len(cps) > 0 {
 			h.AnchoredSeq = cps[len(cps)-1].Seq
@@ -155,7 +173,7 @@ func Export(ctx context.Context, db *store.DB, orgID string, trust Trust, now ti
 		if err := flush(h.FirstSeq - 1); err != nil {
 			return err
 		}
-		entries, err := tx.QueryContext(ctx, "SELECT "+entryColumns+" FROM audit_log WHERE "+where+" ORDER BY seq", args...)
+		entries, err := tx.QueryContext(ctx, "SELECT "+entryColumns+" FROM audit_log WHERE "+where+after+" ORDER BY seq", args...)
 		if err != nil {
 			return err
 		}

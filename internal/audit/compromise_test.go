@@ -3,6 +3,7 @@
 package audit_test
 
 import (
+	"context"
 	"crypto/rand"
 	"strings"
 	"testing"
@@ -308,6 +309,123 @@ func TestVerifyChain_CompromiseCutoffSurvivesPrune(t *testing.T) {
 		signedBy(t, e, leaked, now.Add(3*time.Minute))
 		if err := verify(); err == nil || !strings.Contains(err.Error(), audit.ErrCompromisedRoot.Error()) {
 			t.Fatalf("a forged checkpoint after the entry was pruned: %v", err)
+		}
+	})
+}
+
+func execSQL(t *testing.T, e env, q string, args ...any) {
+	t.Helper()
+	if _, err := e.db.Writer.ExecContext(context.Background(), q, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// root_compromises is held to the audit log: a row edited to a later seq, to an earlier one, or deleted does not move
+// the cutoff to where a checkpoint of the leaked key would pass. Raised or lowered it fails the verification as
+// altered (the entry of the replacement is not at that seq), and deleted it leaves no cutoff, so every checkpoint
+// under the replaced root is refused.
+func TestVerifyChain_TamperedCutoffRow(t *testing.T) {
+	for name, tamper := range map[string]func(t *testing.T, e env){
+		"raised": func(t *testing.T, e env) {
+			execSQL(t, e, "UPDATE root_compromises SET seq = 1000 WHERE chain = $1", e.a)
+		},
+		"lowered": func(t *testing.T, e env) { execSQL(t, e, "UPDATE root_compromises SET seq = 2 WHERE chain = $1", e.a) },
+		"deleted": func(t *testing.T, e env) { execSQL(t, e, "DELETE FROM root_compromises WHERE chain = $1", e.a) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup(t, func(t *testing.T, e env) {
+				now := time.Now()
+				s, ca1 := freshCA(t, e, time.Hour)
+				leaked := ca1.AuditSigner()
+				for range 3 {
+					record(t, e.db, login(e.a, "usr_1"))
+				}
+				replace(t, e, s, now, e.a)
+				record(t, e.db, login(e.a, "usr_1"))
+				signedBy(t, e, leaked, now.Add(time.Minute)) // seq 5, after the replacement
+				trust := trustOf(t, e)
+				verify := func() error {
+					_, _, err := audit.VerifyChain(storetest.OrgCtx(t, e.a), e.db, e.a, trust)
+					return err
+				}
+				if err := verify(); err == nil || !strings.Contains(err.Error(), audit.ErrCompromisedRoot.Error()) {
+					t.Fatalf("the premise: %v", err)
+				}
+				tamper(t, e)
+				if err := verify(); err == nil {
+					t.Fatal("the forged checkpoint verifies after the row was edited")
+				}
+			})
+		})
+	}
+}
+
+// An export that spans a replacement and a retention cut starts after the new key's checkpoint at the replacement's
+// entry, with that checkpoint as its start, and verifies with the new pin.
+func TestExport_AfterAReplacementAndARetentionCut(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		ctx := sys(t)
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		for range 2 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		signedBy(t, e, ca1.AuditSigner(), now) // seq 2, the checkpoint retention will anchor on
+		record(t, e.db, login(e.a, "usr_1"))
+		plan := replace(t, e, s, now, e.a) // entry 4
+		fresh, err := castore.LoadCA(ctx, e.db, s, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signedBy(t, e, fresh.AuditSigner(), now.Add(time.Minute)) // seq 4
+		record(t, e.db, login(e.a, "usr_1"))
+		signedBy(t, e, fresh.AuditSigner(), now.Add(2*time.Minute)) // seq 5
+		execSQL(t, e, "DELETE FROM audit_log WHERE org_id = $1 AND seq <= 2", e.a)
+		trust := trustOf(t, e)
+		var lines []string
+		if err := audit.Export(ctx, e.db, e.a, trust, now, func(l []byte) error { lines = append(lines, string(l)); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		res, err := audit.VerifyExport(strings.NewReader(strings.Join(lines, "\n")+"\n"), pki.RootPin(plan.NewRoot()))
+		if err != nil || res.FirstSeq != 5 || res.Entries != 1 || res.AnchoredSeq != 5 {
+			t.Fatalf("the export after the cut: %+v, %v", res, err)
+		}
+	})
+}
+
+// A chain rewritten consistently before the replacement does not export clean: the checkpoint of the old key no
+// longer matches the entry it names, so it is not left out, and the export fails with the new pin, though the
+// new key's checkpoint was signed over the rewritten head.
+func TestExport_ARewrittenChainDoesNotExportClean(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		ctx := sys(t)
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		for range 3 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		signedBy(t, e, ca1.AuditSigner(), now) // seq 3
+		e2 := entryAt(t, e, e.a, 2)
+		e2.Action = "session.logout"
+		h2 := audit.ChainHash(e2.PrevHash, e2)
+		e3 := entryAt(t, e, e.a, 3)
+		e3.PrevHash = h2
+		h3 := audit.ChainHash(h2, e3)
+		execSQL(t, e, "UPDATE audit_log SET action = $1, hash = $2 WHERE org_id = $3 AND seq = 2", e2.Action, h2, e.a)
+		execSQL(t, e, "UPDATE audit_log SET prev_hash = $1, hash = $2 WHERE org_id = $3 AND seq = 3", h2, h3, e.a)
+		execSQL(t, e, "UPDATE audit_heads SET hash = $1 WHERE chain = $2", h3, e.a)
+		plan := replace(t, e, s, now, e.a)
+		fresh, err := castore.LoadCA(ctx, e.db, s, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signedBy(t, e, fresh.AuditSigner(), now.Add(time.Minute))
+		var lines []string
+		if err := audit.Export(ctx, e.db, e.a, trustOf(t, e), now, func(l []byte) error { lines = append(lines, string(l)); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := audit.VerifyExport(strings.NewReader(strings.Join(lines, "\n")+"\n"), pki.RootPin(plan.NewRoot())); err == nil {
+			t.Fatal("a chain rewritten before the replacement exported clean")
 		}
 	})
 }

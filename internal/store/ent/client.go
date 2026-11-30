@@ -9132,7 +9132,8 @@ func (c *RootCompromiseClient) Hooks() []Hook {
 
 // Interceptors returns the client interceptors.
 func (c *RootCompromiseClient) Interceptors() []Interceptor {
-	return c.inters.RootCompromise
+	inters := c.inters.RootCompromise
+	return append(inters[:len(inters):len(inters)], rootcompromise.Interceptors[:]...)
 }
 
 func (c *RootCompromiseClient) mutate(ctx context.Context, m *RootCompromiseMutation) (Value, error) {

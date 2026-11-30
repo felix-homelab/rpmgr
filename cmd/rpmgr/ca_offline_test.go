@@ -399,6 +399,10 @@ func TestCANewRootCompromised(t *testing.T) {
 	if st, err := os.Stat(out); err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("tokens file: %v, %v", st, err)
 	}
+	// The API, the CLI's table and, through them, Settings -> PKI name the ended keys.
+	if code, stdout, _ := run("ca", "status"); code != cli.ExitOK || strings.Count(stdout, "compromised") < 4 {
+		t.Errorf("ca status after the replacement: %q", stdout)
+	}
 	if code, _, stderr := run("ca", "new-root", "--compromised", "--yes", "--tokens-out", out); code != cli.ExitError || !strings.Contains(stderr, "never overwritten") {
 		t.Errorf("a second run over the file: exit %d, %q", code, stderr)
 	}
