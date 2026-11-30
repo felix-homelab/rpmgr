@@ -48,6 +48,7 @@ func FinalCheckpoints(sys context.Context, o CheckpointOptions) error {
 
 func writeCheckpoints(ctx context.Context, o CheckpointOptions, fence func(*ent.Tx) error, due func(audit.Head, *audit.Checkpoint) bool) error {
 	var cps []audit.Checkpoint
+	var broken map[string]string
 	err := store.WriteTx(ctx, o.DB, func(tx *ent.Tx) error {
 		if fence != nil {
 			if err := fence(tx); err != nil {
@@ -55,9 +56,17 @@ func writeCheckpoints(ctx context.Context, o CheckpointOptions, fence func(*ent.
 			}
 		}
 		var err error
-		cps, err = audit.WriteCheckpoints(ctx, tx, o.CA.AuditSigner(), o.Now(), due)
+		cps, broken, err = audit.WriteVerifiedCheckpoints(ctx, tx, o.CA.AuditSigner(), o.Now(), due)
 		return err
 	})
+	// A chain whose entries after its last checkpoint do not verify gets no checkpoint, which would bless them;
+	// it is logged as an error at every run that finds it due, which is the alert this design has.
+	for chain, why := range broken {
+		if o.Logger != nil {
+			o.Logger.Error("an audit chain does not verify from its last checkpoint, so no checkpoint was signed; investigate before it is anchored",
+				"chain", chain, "problem", why)
+		}
+	}
 	if err != nil || len(cps) == 0 {
 		return err
 	}

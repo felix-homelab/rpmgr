@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/felix-homelab/rpmgr/internal/audit"
+	"github.com/felix-homelab/rpmgr/internal/ids"
 	"github.com/felix-homelab/rpmgr/internal/pki"
 	"github.com/felix-homelab/rpmgr/internal/pki/castore"
 	"github.com/felix-homelab/rpmgr/internal/secret"
@@ -325,12 +326,15 @@ func execSQL(t *testing.T, e env, q string, args ...any) {
 // altered (the entry of the replacement is not at that seq), and deleted it leaves no cutoff, so every checkpoint
 // under the replaced root is refused.
 func TestVerifyChain_TamperedCutoffRow(t *testing.T) {
-	for name, tamper := range map[string]func(t *testing.T, e env){
-		"raised": func(t *testing.T, e env) {
+	for name, tc := range map[string]struct {
+		tamper func(t *testing.T, e env)
+		want   string
+	}{
+		"raised": {func(t *testing.T, e env) {
 			execSQL(t, e, "UPDATE root_compromises SET seq = 1000 WHERE chain = $1", e.a)
-		},
-		"lowered": func(t *testing.T, e env) { execSQL(t, e, "UPDATE root_compromises SET seq = 2 WHERE chain = $1", e.a) },
-		"deleted": func(t *testing.T, e env) { execSQL(t, e, "DELETE FROM root_compromises WHERE chain = $1", e.a) },
+		}, "table was altered"},
+		"lowered": {func(t *testing.T, e env) { execSQL(t, e, "UPDATE root_compromises SET seq = 2 WHERE chain = $1", e.a) }, "table was altered"},
+		"deleted": {func(t *testing.T, e env) { execSQL(t, e, "DELETE FROM root_compromises WHERE chain = $1", e.a) }, audit.ErrCompromisedRoot.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			setup(t, func(t *testing.T, e env) {
@@ -351,13 +355,169 @@ func TestVerifyChain_TamperedCutoffRow(t *testing.T) {
 				if err := verify(); err == nil || !strings.Contains(err.Error(), audit.ErrCompromisedRoot.Error()) {
 					t.Fatalf("the premise: %v", err)
 				}
-				tamper(t, e)
-				if err := verify(); err == nil {
-					t.Fatal("the forged checkpoint verifies after the row was edited")
+				tc.tamper(t, e)
+				if err := verify(); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("after the row was edited: %v, want %q", err, tc.want)
 				}
 			})
 		})
 	}
+}
+
+// Two entries name the root, the real one and a later forged one with the row raised to it: the earlier seq wins,
+// so a checkpoint of the leaked key between them is still refused.
+func TestVerifyChain_TheEarliestEntryNamingTheRootWins(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		leaked := ca1.AuditSigner()
+		for range 3 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		plan := replace(t, e, s, now, e.a) // entry 4
+		record(t, e.db, login(e.a, "usr_1"))
+		signedBy(t, e, leaked, now.Add(time.Minute)) // seq 5, between the two
+		fake := record(t, e.db, audit.Entry{OrgID: e.a, ActorType: audit.ActorSystem, ActorID: "local-cli", Action: audit.ActionRootCompromised,
+			TargetType: "ca", Result: audit.Success, Diff: audit.RootsDiff(plan.Replaced())}) // seq 6
+		execSQL(t, e, "UPDATE root_compromises SET seq = $1 WHERE chain = $2", fake.Seq, e.a)
+		_, _, err := audit.VerifyChain(storetest.OrgCtx(t, e.a), e.db, e.a, trustOf(t, e))
+		if err == nil || !strings.Contains(err.Error(), audit.ErrCompromisedRoot.Error()) {
+			t.Fatalf("a checkpoint of the leaked key before the forged entry: %v", err)
+		}
+	})
+}
+
+// A row that no entry backs fails the read: with the entry of the replacement gone, a row raised past every
+// checkpoint is not taken as it stands.
+func TestWithCompromises_ARowWithNoEntryFails(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		s, _ := freshCA(t, e, time.Hour)
+		for range 3 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		replace(t, e, s, time.Now(), e.a)
+		execSQL(t, e, "DELETE FROM audit_log WHERE org_id = $1 AND action = $2", e.a, audit.ActionRootCompromised)
+		execSQL(t, e, "UPDATE root_compromises SET seq = 1000 WHERE chain = $1", e.a)
+		err := store.ReadTx(sys(t), e.db, func(tx *ent.Tx, _ store.Revision) error {
+			_, err := trustOf(t, e).WithCompromises(sys(t), tx)
+			return err
+		})
+		if err == nil || !strings.Contains(err.Error(), "table was altered") {
+			t.Fatalf("WithCompromises with a row no entry backs: %v", err)
+		}
+	})
+}
+
+// Attack A (the review's): retention pruned the entry of the replacement; the writer appends a tampered entry, a
+// checkpoint signed with the leaked key, and a fake entry of the replacement, and raises the row to it. The leaked
+// checkpoint lies above the checkpoints of the new key, which it cannot raise.
+func TestVerifyChain_AForgedCutoffAfterRetentionDoesNotAdmitTheLeakedKey(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		ctx := sys(t)
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		leaked := ca1.AuditSigner()
+		for range 3 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		signedBy(t, e, leaked, now)
+		plan := replace(t, e, s, now, e.a)
+		fresh, err := castore.LoadCA(ctx, e.db, s, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signedBy(t, e, fresh.AuditSigner(), now.Add(time.Minute)) // seq 4
+		record(t, e.db, login(e.a, "usr_1"))
+		signedBy(t, e, fresh.AuditSigner(), now.Add(2*time.Minute)) // seq 5
+		if err := store.WriteTx(ctx, e.db, func(tx *ent.Tx) (err error) {
+			_, err = audit.Prune(ctx, tx, e.a, time.Now().Add(time.Hour))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		trust := trustOf(t, e)
+		verify := func() error {
+			_, _, err := audit.VerifyChain(storetest.OrgCtx(t, e.a), e.db, e.a, trust)
+			return err
+		}
+		if err := verify(); err != nil {
+			t.Fatal(err)
+		}
+		record(t, e.db, login(e.a, "usr_evil")) // seq 6
+		signedBy(t, e, leaked, now.Add(3*time.Minute))
+		fake := record(t, e.db, audit.Entry{OrgID: e.a, ActorType: audit.ActorSystem, ActorID: "local-cli", Action: audit.ActionRootCompromised,
+			TargetType: "ca", Result: audit.Success, Diff: audit.RootsDiff(plan.Replaced())})
+		execSQL(t, e, "UPDATE root_compromises SET seq = $1 WHERE chain = $2", fake.Seq, e.a)
+		if err := verify(); err == nil {
+			t.Fatal("a checkpoint of the leaked key after the replacement verifies")
+		}
+	})
+}
+
+// Attack B (the review's), as it can happen: an org created after the replacement has checkpoints of the new key
+// only; a writer plants a fake entry of the replacement, a row for it and a checkpoint of the leaked key after the
+// first new-key one. It lies above that checkpoint, so it is refused whatever the row says.
+func TestVerifyChain_APlantedRowForAChainCreatedAfterTheReplacement(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		ctx := sys(t)
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		leaked := ca1.AuditSigner()
+		record(t, e.db, login(e.a, "usr_1"))
+		plan := replace(t, e, s, now, e.a) // org b is not anchored, as an org created later is not
+		fresh, err := castore.LoadCA(ctx, e.db, s, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record(t, e.db, login(e.b, "usr_2"))
+		signedBy(t, e, fresh.AuditSigner(), now.Add(time.Minute)) // the job's first checkpoint of b, seq 1
+		record(t, e.db, login(e.b, "usr_evil"))
+		signedBy(t, e, leaked, now.Add(2*time.Minute)) // seq 2, the leaked key's
+		fake := record(t, e.db, audit.Entry{OrgID: e.b, ActorType: audit.ActorSystem, ActorID: "local-cli", Action: audit.ActionRootCompromised,
+			TargetType: "ca", Result: audit.Success, Diff: audit.RootsDiff(plan.Replaced())})
+		execSQL(t, e, "INSERT INTO root_compromises (id, chain, root_hash, seq, created_at) VALUES ($1, $2, $3, $4, $5)",
+			ids.New("rcp"), e.b, plan.Replaced()[0], fake.Seq, time.Now().UTC())
+		if _, _, err := audit.VerifyChain(storetest.OrgCtx(t, e.b), e.db, e.b, trustOf(t, e)); err == nil {
+			t.Fatal("a checkpoint of the leaked key verifies in a chain with a planted row")
+		}
+	})
+}
+
+// Attack C (the review's): retention cut the chain on a checkpoint of the replaced root and an entry between it and
+// the new key's anchor is altered. The online chain is broken, so the export takes no shortcut and does not verify
+// with the new pin.
+func TestExport_AnAlteredEntryBelowTheAnchorDoesNotExportClean(t *testing.T) {
+	setup(t, func(t *testing.T, e env) {
+		ctx := sys(t)
+		now := time.Now()
+		s, ca1 := freshCA(t, e, time.Hour)
+		for range 2 {
+			record(t, e.db, login(e.a, "usr_1"))
+		}
+		signedBy(t, e, ca1.AuditSigner(), now)
+		record(t, e.db, login(e.a, "usr_1"))
+		plan := replace(t, e, s, now, e.a)
+		fresh, err := castore.LoadCA(ctx, e.db, s, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signedBy(t, e, fresh.AuditSigner(), now.Add(time.Minute))
+		record(t, e.db, login(e.a, "usr_1"))
+		signedBy(t, e, fresh.AuditSigner(), now.Add(2*time.Minute))
+		execSQL(t, e, "DELETE FROM audit_log WHERE org_id = $1 AND seq <= 2", e.a)
+		execSQL(t, e, "UPDATE audit_log SET actor_id = 'usr_evil' WHERE org_id = $1 AND seq = 3", e.a)
+		trust := trustOf(t, e)
+		if _, _, err := audit.VerifyChain(storetest.OrgCtx(t, e.a), e.db, e.a, trust); err == nil {
+			t.Fatal("the premise: the online chain is broken")
+		}
+		var lines []string
+		if err := audit.Export(ctx, e.db, e.a, trust, now, func(l []byte) error { lines = append(lines, string(l)); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := audit.VerifyExport(strings.NewReader(strings.Join(lines, "\n")+"\n"), pki.RootPin(plan.NewRoot())); err == nil {
+			t.Fatal("an export of a chain with an altered entry verified with the new pin")
+		}
+	})
 }
 
 // An export that spans a replacement and a retention cut starts after the new key's checkpoint at the replacement's

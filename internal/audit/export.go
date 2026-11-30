@@ -122,8 +122,17 @@ func Export(ctx context.Context, db *store.DB, orgID string, trust Trust, now ti
 		// Checkpoints under a root replaced as compromised are left out once a checkpoint of the new key anchors
 		// the replacement: it covers the earlier history through the hash chain, and the export then verifies
 		// with the new pin alone. Without such an anchor, or for the checkpoint a retention cut anchors on, they stay.
+		base := trust
 		if trust, err = trust.WithCompromises(ctx, tx); err != nil {
 			return err
+		}
+		// The shortcut rests on the chain, so it is taken only for a chain that verifies online: for one that does
+		// not, every checkpoint stays and the export fails to verify with the new pin, which is the safe way.
+		shortcut := len(trust.Compromised) > 0
+		if shortcut {
+			if _, _, verr := VerifyChain(ctx, db, orgID, base); verr != nil {
+				shortcut = false
+			}
 		}
 		entryHash := func(seq int64) ([]byte, bool) {
 			r, err := tx.QueryContext(ctx, "SELECT hash FROM audit_log WHERE "+where+" AND seq = $"+strconv.Itoa(len(args)+1), append(slices.Clone(args), seq)...)
@@ -134,7 +143,11 @@ func Export(ctx context.Context, db *store.DB, orgID string, trust Trust, now ti
 			ok, err := scanFirst(r, &h)
 			return h, ok && err == nil
 		}
-		cps, start := trust.withoutReplaced(cps, chainOf(orgID), first, entryHash)
+		var start int64
+		if shortcut {
+			trust = trust.WithAnchors(cps)
+			cps, start = trust.withoutReplaced(cps, chainOf(orgID), first, entryHash)
+		}
 		after := "" // an export that starts after the anchor leaves out the entries before it
 		if start > 0 {
 			after = " AND seq > " + strconv.FormatInt(start, 10)
