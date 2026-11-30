@@ -177,7 +177,12 @@ not refuse the second write, because such a store would overwrite entries and le
    shipping. A permission to put includes the permission to overwrite. To keep the entries,
    create the bucket with Object Lock enabled and set `lock_days` below: a locked entry cannot be
    removed, and a rewrite stays recoverable as an earlier version. A running controller sees a
-   rewrite as a break; a restore reads the current versions.
+   rewrite as a break; a restore with `lock_days` set reads the first version of each entry
+   instead of the current one, which needs two more permissions: **`s3:ListBucketVersions`** on
+   the bucket, to list the versions, and **`s3:GetObjectVersion`** on the objects under the
+   prefix, to read one. Without them the restore stops with an error that names the missing
+   permission. A current version that differs from the first one, or a delete marker on top, is
+   reported in the restore review.
 
 2. **Put the key in a file** that only `rpmgr` can read, mode 0600 or 0400, with the two keys of
    the file the external audit sink uses and nothing else:
@@ -371,7 +376,8 @@ A restore takes the instance back to the time of the backup, and secures it:
 
 When the revocations since the backup may be incomplete, the restore still applies every one it
 can read, then fails closed: no source was given and the local log is missing, a source cannot be
-read, the sink's chain is broken, or an entry has a kind this version does not know. It prints
+read, the sink's chain is broken, an entry has a kind this version does not know, or an entry of
+an S3 sink with `lock_days` was overwritten or hidden after it was written. It prints
 `FAILED CLOSED` with the reasons, and the instance enters **restore review**:
 
 - The instance and every organisation are **read-only**: changes are refused with

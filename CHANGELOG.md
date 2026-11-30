@@ -71,6 +71,12 @@ Changes to the design documents are not recorded here: see the git history and t
   Lock, so that an entry cannot be removed and a rewrite stays recoverable as an earlier version.
   The credentials file holds `access_key_id` and `secret_access_key`, mode 0600 or 0400, and its
   content is in no log or error. (#701)
+- `rpmgr restore` from an S3 sink written with `revocation_log.s3.lock_days` now reads the first
+  version of each entry, not the current one, and puts every entry whose current version differs
+  from it (an overwrite, or a delete marker on top) into the restore review. The credentials need
+  `s3:ListBucketVersions` and `s3:GetObjectVersion` for it
+  ([Backup and restore](docs/guide/operations/backup-and-restore.md#an-s3-compatible-sink)).
+  (#1239)
 - The root CA's key can leave the controller. `rpmgr ca offline-root --out <file>` moves it into a
   file that a passphrase protects and removes it from the database; `rpmgr ca sign-intermediate`
   signs the next issuing intermediate on the offline host, and `rpmgr ca import-intermediate`
