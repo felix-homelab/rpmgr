@@ -264,7 +264,7 @@ func anchorAuditChains(ctx context.Context, tx *ent.Tx, plan *castore.Compromise
 	for _, org := range orgs {
 		why := reason
 		if b, ok := broken[chainName(org)]; ok {
-			why += "; THIS CHAIN DID NOT VERIFY BEFORE THE REPLACEMENT (" + b + "), so no checkpoint of the new key anchors it"
+			why += "; THIS CHAIN DID NOT VERIFY BEFORE THE REPLACEMENT (" + b + "), so no checkpoint of the new key anchors it, and the checkpoint job signs none until it verifies"
 		}
 		if _, err := audit.AnchorCompromise(ctx, tx, org, plan.Replaced(), why); err != nil {
 			return nil, err

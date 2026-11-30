@@ -230,3 +230,29 @@ func loadCutoffs(ctx context.Context, tx *ent.Tx) (map[string]map[string]int64, 
 	}
 	return cuts, errors.Join(rs.Err(), rs.Close())
 }
+
+// WithAnchors returns t with, for each chain of cps, the lowest seq of a checkpoint that a root which was not
+// replaced vouches for. A checkpoint under a replaced root then counts only below it as well as below the cutoff
+// (checkAnchored): the cutoff is read from the database, which whoever can write it can forge, and this bound is
+// set by the checkpoints of a key that did not leak. cps is the set being verified: the database's checkpoints of
+// the chain, or the objects of a sink.
+func (t Trust) WithAnchors(cps []Checkpoint) Trust {
+	if len(t.Compromised) == 0 {
+		return t
+	}
+	out := t
+	out.anchors = map[string]int64{}
+	for _, c := range cps {
+		if _, root, err := t.signerRoot(c); err != nil || t.isReplaced(root) {
+			continue
+		}
+		if a, ok := out.anchors[c.Chain()]; !ok || c.Seq < a {
+			out.anchors[c.Chain()] = c.Seq
+		}
+	}
+	return out
+}
+
+func (t Trust) isReplaced(root *x509.Certificate) bool {
+	return slices.ContainsFunc(t.Compromised, func(k Compromise) bool { return k.Root.Equal(root) })
+}

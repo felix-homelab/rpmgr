@@ -643,43 +643,56 @@ replacement is a **hard cut of the data plane** until every agent has re-enrolle
   archive still holds as active, in overlap or waiting **refuses and changes nothing**
   ([Revocation log](#revocation-log)). The way back is a later backup; applying the replacement
   again would leave the archive with no root that issues, as the new root's key is not in it.
-- **Audit checkpoints of a replaced root.** They stay verifiable **only below the replacement**: a
-  checkpoint that a replaced root vouches for counts when its seq is below that of the
-  `ca.root_compromised` entry in its chain, and is refused (`audit: the checkpoint is signed under a
-  root replaced as compromised …`) at that seq or later, and in a chain that has no such entry. The
-  signer chooses a checkpoint's time, so a time bound would bound nothing; the seq is held by the
-  hash chain. The seq is also kept in `root_compromises` ([06](06-data-model.md#pki-and-acme)), which
-  audit retention never prunes, so the rule outlives the entry; but the table is not trusted by
-  itself: a row at or after the chain's first remaining entry counts only if the chain holds an entry
-  `ca.root_compromised` at exactly that seq that names the root, the cutoff is the smallest seq of any
-  entry that names it, and a row that does not match fails every verification that needs it (a row
-  edited, raised or lowered, is found; a row deleted leaves no cutoff, which refuses everything under
-  the root). A row below the first remaining entry covers only history that retention removed. Every
-  root the run ends gets its cutoff, including one an earlier rotation retired, which the run also marks compromised so that
-  nothing under a leaked key chains to it. So whoever holds the leaked key cannot sign a checkpoint
-  for a head the replacement did not see, and what was anchored before it keeps its evidence; the
-  new key's checkpoint at the replacement's entry covers the history before it through the hash
-  chain. This holds for the verification of the chain and of an object-storage sink.
+- **Audit checkpoints of a replaced root.** A checkpoint that a replaced root vouches for counts only
+  **below the replacement**, and is refused (`audit: the checkpoint is signed under a root replaced as
+  compromised …`) otherwise. The signer chooses a checkpoint's time, so a time bound would bound
+  nothing; the bound is a seq, and two things set it, of which the **stricter holds**:
+  1. **A checkpoint of a key that did not leak.** The checkpoint must lie below every checkpoint of
+     the set being verified that a root which was not replaced vouches for. The replacement signs one
+     at exactly the entry that records it, and a chain created after it starts with one. A writer of
+     the database can forge entries and rows but cannot sign for a key it does not hold, so this
+     bound cannot be raised. It is **what holds online**: for a chain's own verification the set is the
+     database's checkpoints of the chain, and for the check of an object-storage sink it is the **sink's
+     own objects**, which a database writer does not control. It holds only once such a checkpoint
+     exists (a chain the replacement could not anchor has none, below).
+  2. **The cutoff.** The seq of the entry `ca.root_compromised` in the chain, kept also in
+     `root_compromises` ([06](06-data-model.md#pki-and-acme)), which audit retention never prunes. The
+     table is not trusted by itself: a row at or after the chain's first remaining entry counts only if
+     the chain holds an entry at exactly that seq that names the root, the cutoff is the smallest seq of
+     any entry that names it, and a row that does not match fails every verification that needs it. A
+     row below the first remaining entry covers only history that retention removed. This bound rests
+     on entries, which past the replacement only the checkpoints it admits protect, so it is **not**
+     proof against a database writer by itself; it is what bounds the rest and the chains with no
+     checkpoint of the new key yet.
+  Every root the run ends gets its cutoff, including one an earlier rotation retired, which the run
+  also marks compromised so that nothing under a leaked key chains to it. So whoever holds the
+  leaked key cannot sign a checkpoint for a head the replacement did not see; what was anchored before
+  the replacement keeps its evidence; the new key's checkpoint at the replacement's entry covers the
+  history before it through the hash chain.
 - **An export that spans the replacement** leaves out the checkpoints of the replaced roots once a
-  checkpoint of the new key at or after the replacement's entry exists. Nothing it relies on is taken
-  on trust: it omits a checkpoint only if its signature verifies and its head hash is that of the
-  entry it names, and the anchor must match its entry as well; any checkpoint that does not match
-  stays, and the export then fails to verify. Where retention cut the chain and the checkpoint just
-  before its first entry is the old root's, that checkpoint cannot be checked against an entry that is
-  gone, so the export starts after the new key's checkpoint, which is its start. It verifies with the
-  **new pin** alone, and proves what any export proves of a chain: the entries link and hash from its
-  start, and the new key's checkpoints match them, so the history before the replacement is anchored
-  by a key that did not leak, as of the replacement (an export cut by retention proves nothing of
-  what is before its start). It proves nothing about the old checkpoints it omits; an export made
-  before the replacement verifies with the old pin and holds them. With the old pin an export made
-  after fails at the checkpoints of the new key, as no cross-certificate links the roots.
-- **A chain that does not verify** when the replacement runs is not anchored: the command verifies
-  every chain first and, for one that fails, still replaces the root (an emergency needs that) and
-  records the entry and cutoff, but signs no checkpoint of the new key over it, says so in the
-  entry's reason and in its output, and an export of that chain does not verify with the new pin.
-  The new key's checkpoint is never a blessing of a history that was rewritten. The leaked key can
-  still re-sign a history it rewrote below the replacement if it was written to before it, and the
-  checkpoints it signed then no longer match: a copy of the checkpoints in an audit sink is what shows that.
+  checkpoint of the new key at or after the replacement's entry exists, and only for a chain that
+  **verifies online**: for one that does not, nothing is left out and the export fails to verify with
+  the new pin. Nothing it relies on is taken on trust: it omits a checkpoint only if its signature
+  verifies and its head hash is that of the entry it names, and the anchor must match its entry as
+  well; any checkpoint that does not match stays. Where retention cut the chain and the checkpoint
+  just before its first entry is the old root's, that checkpoint cannot be checked against an entry
+  that is gone, so the export starts after the new key's checkpoint, which is its start. It verifies
+  with the **new pin** alone, and proves what any export proves of a chain: the entries link and hash
+  from its start, and the new key's checkpoints match them, so the history before the replacement is
+  anchored by a key that did not leak, as of the replacement (an export cut by retention proves nothing
+  of what is before its start). It proves nothing about the old checkpoints it omits; an export made
+  before the replacement verifies with the old pin and holds them. With the old pin an export made after
+  fails at the checkpoints of the new key, as no cross-certificate links the roots.
+- **A chain that does not verify** is never blessed with a checkpoint of the new key. When the
+  replacement runs, the command verifies every chain first and, for one that fails, still replaces the
+  root (an emergency needs that) and records the entry and cutoff, but signs no checkpoint over it,
+  and says so in the entry's reason and in its output. The checkpoint job does the same afterwards: it
+  signs the head of a chain that is due only if the entries after its last checkpoint verify, and for
+  one that does not it signs nothing and logs an error at each run that finds it due, which is the
+  alert this design has (there is no separate alerting channel for it). An export of such a chain does
+  not verify with the new pin. The leaked key can still re-sign a history it rewrote below the
+  replacement if the database was written to before it, and the checkpoints it signed then no longer
+  match: a copy of the checkpoints in an audit sink is what shows that.
 
 ## Enrollment
 

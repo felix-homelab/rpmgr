@@ -3,10 +3,12 @@
 package controller_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -343,5 +345,44 @@ func TestAuditExportAcrossTwoRootRotations(t *testing.T) {
 	}
 	if err := verify(org, r3); err != nil {
 		t.Fatalf("a chain signed under the third root, with its pin: %v", err)
+	}
+}
+
+// A chain whose entries after its last checkpoint do not verify gets no checkpoint from the job: it would bless
+// them. The error is logged, and a chain that verifies is still checkpointed.
+func TestCheckpointJobDoesNotAnchorABrokenChain(t *testing.T) {
+	db := storetest.Migrated(t, store.SQLite)
+	e := startSessions(t, db, "0.1.0", 0)
+	leases := lease.New(db, "ctn_test", nil)
+	var logs bytes.Buffer
+	o := controller.CheckpointOptions{DB: db, CA: e.ca, Leases: leases, Now: time.Now, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Log: &audit.CheckpointLog{Path: filepath.Join(t.TempDir(), "audit-checkpoints.log")}}
+	record := func(org string) {
+		t.Helper()
+		if _, err := audit.Record(context.Background(), db, audit.Entry{OrgID: org, ActorType: audit.ActorSystem, ActorID: "test", Action: "test.run", Result: audit.Success}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("")
+	record(e.org)
+	if err := controller.FinalCheckpoints(e.sys, o); err != nil { // both chains verify: both get one
+		t.Fatal(err)
+	}
+	if n := e.db.Client().AuditCheckpoint.Query().CountX(e.sys); n != 2 {
+		t.Fatalf("%d checkpoints, want 2", n)
+	}
+	record("")
+	record(e.org)
+	if _, err := db.Writer.ExecContext(context.Background(), "UPDATE audit_log SET action = 'test.altered' WHERE org_id = $1 AND seq = 2", e.org); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.FinalCheckpoints(e.sys, o); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.db.Client().AuditCheckpoint.Query().CountX(e.sys); n != 3 {
+		t.Fatalf("%d checkpoints, want 3: the instance chain's, not the altered org chain's", n)
+	}
+	if !strings.Contains(logs.String(), "does not verify from its last checkpoint") || !strings.Contains(logs.String(), e.org) {
+		t.Fatalf("the broken chain was not logged:\n%s", logs.String())
 	}
 }
