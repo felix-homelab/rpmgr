@@ -687,7 +687,10 @@ func sinceBackup(ctx context.Context, backupLog, local string, sources []string,
 		}
 	}
 	for _, src := range sources {
-		entries, err := readSource(ctx, src, rl)
+		entries, findings, err := readSource(ctx, src, rl)
+		for _, f := range findings {
+			problems = append(problems, fmt.Sprintf("%s: %s", src, f))
+		}
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", src, err))
 			continue
@@ -709,24 +712,35 @@ func sinceBackup(ctx context.Context, backupLog, local string, sources []string,
 
 // readSource reads a sink directory, an s3:// sink or a local log, verifying its chain. An s3://
 // sink is read with the store and the credentials file of the boot file's revocation_log.s3, which
-// need not be the boot file's own sink: a restore may read the old sink of another bucket.
-func readSource(ctx context.Context, path string, rl config.RevocationLog) ([]revlog.Entry, error) {
+// need not be the boot file's own sink: a restore may read the old sink of another bucket. With
+// revocation_log.s3.lock_days set it reads the original version of each object, never a later one,
+// and returns as findings the objects whose current version is not the original, also when it
+// returns an error (docs/04-security.md, "Revocation log").
+func readSource(ctx context.Context, path string, rl config.RevocationLog) ([]revlog.Entry, []string, error) {
 	if _, _, isS3, _ := (config.RevocationLog{Sink: path}).S3Sink(); isS3 {
 		b, err := openS3Sink(ctx, rl, path)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		defer b.Close()
-		return readSink(revlog.NewSink(b))
+		if rl.S3.LockDays > 0 {
+			o := b.Originals()
+			entries, err := readSink(revlog.NewSink(o))
+			return entries, o.Findings(), err
+		}
+		entries, err := readSink(revlog.NewSink(b))
+		return entries, nil, err
 	}
 	st, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !st.IsDir() {
-		return revlog.Read(path)
+		entries, err := revlog.Read(path)
+		return entries, nil, err
 	}
-	return readSink(revlog.NewSink(revlog.DirBackend{Dir: path}))
+	entries, err := readSink(revlog.NewSink(revlog.DirBackend{Dir: path}))
+	return entries, nil, err
 }
 
 func readSink(s *revlog.Sink) ([]revlog.Entry, error) {

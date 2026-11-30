@@ -276,6 +276,31 @@ func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
 	return b, nil
 }
 
+// GetVersion reads one version of the object under key, at most MaxObject bytes. It is Get for the
+// version ID a listing of versions gave, so that an overwrite or a delete marker on top does not
+// change what is read.
+func (c *Client) GetVersion(ctx context.Context, key, versionID string) ([]byte, error) {
+	if err := validKey(key); err != nil {
+		return nil, err
+	}
+	if versionID == "" {
+		return nil, errors.New("objstore: a version ID is needed")
+	}
+	resp, err := c.do(ctx, "get version", http.MethodGet, key, url.Values{"versionId": {versionID}}, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxObject+1))
+	if err != nil {
+		return nil, fmt.Errorf("objstore get version: %w", err)
+	}
+	if len(b) > MaxObject {
+		return nil, fmt.Errorf("objstore get version: the object is larger than %d bytes", MaxObject)
+	}
+	return b, nil
+}
+
 // Delete removes key, or one version of it; a locked version is refused (see Refused).
 func (c *Client) Delete(ctx context.Context, key, versionID string) error {
 	if err := validKey(key); err != nil {
@@ -351,6 +376,117 @@ func (c *Client) ListAfter(ctx context.Context, prefix, startAfter, token string
 			return Page{}, errors.New("objstore list: a truncated answer without a continuation token")
 		}
 		p.Next = v.Next
+	}
+	return p, nil
+}
+
+// Version is one entry of a listing of versions: a version of an object, or a delete marker.
+type Version struct {
+	Key       string
+	VersionID string
+	// IsLatest is set on the current version of the key, which may be a delete marker.
+	IsLatest     bool
+	DeleteMarker bool
+	LastModified time.Time
+}
+
+// VersionPage is one answer of ListVersions: the versions in key order and, within a key, as the
+// store lists them (newest first on S3). The markers continue the listing; they are empty after the
+// last page.
+type VersionPage struct {
+	Versions            []Version
+	NextKeyMarker       string
+	NextVersionIDMarker string
+}
+
+// ListVersions returns up to max entries (at most MaxListPage) of the versions and delete markers
+// of the keys that start with prefix, from the markers of an earlier page. It needs
+// s3:ListBucketVersions.
+func (c *Client) ListVersions(ctx context.Context, prefix, keyMarker, versionIDMarker string, max int) (VersionPage, error) {
+	if max <= 0 || max > MaxListPage {
+		max = MaxListPage
+	}
+	q := url.Values{"versions": {""}, "max-keys": {strconv.Itoa(max)}}
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if keyMarker != "" {
+		q.Set("key-marker", keyMarker)
+		if versionIDMarker != "" {
+			q.Set("version-id-marker", versionIDMarker)
+		}
+	}
+	resp, err := c.do(ctx, "list versions", http.MethodGet, "", q, nil, nil)
+	if err != nil {
+		return VersionPage{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	type entry struct {
+		Key          string `xml:"Key"`
+		VersionID    string `xml:"VersionId"`
+		IsLatest     bool   `xml:"IsLatest"`
+		LastModified string `xml:"LastModified"`
+	}
+	var p VersionPage
+	truncated := false
+	dec := xml.NewDecoder(io.LimitReader(resp.Body, maxAnswer))
+	badAnswer := errors.New("objstore list versions: the answer is not a ListVersionsResult")
+	// Versions and delete markers are read in document order, which is the store's order.
+	root := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) && root {
+				break
+			}
+			return VersionPage{}, badAnswer
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if !root {
+			if se.Name.Local != "ListVersionsResult" {
+				return VersionPage{}, badAnswer
+			}
+			root = true
+			continue
+		}
+		switch se.Name.Local {
+		case "Version", "DeleteMarker":
+			var e entry
+			if dec.DecodeElement(&e, &se) != nil {
+				return VersionPage{}, badAnswer
+			}
+			v := Version{Key: e.Key, VersionID: e.VersionID, IsLatest: e.IsLatest, DeleteMarker: se.Name.Local == "DeleteMarker"}
+			if v.Key == "" || v.VersionID == "" {
+				return VersionPage{}, errors.New("objstore list versions: an entry without a key or a version ID")
+			}
+			v.LastModified, _ = time.Parse(time.RFC3339, e.LastModified)
+			p.Versions = append(p.Versions, v)
+		case "IsTruncated", "NextKeyMarker", "NextVersionIdMarker":
+			var s string
+			if dec.DecodeElement(&s, &se) != nil {
+				return VersionPage{}, badAnswer
+			}
+			switch se.Name.Local {
+			case "IsTruncated":
+				truncated = s == "true"
+			case "NextKeyMarker":
+				p.NextKeyMarker = s
+			default:
+				p.NextVersionIDMarker = s
+			}
+		default:
+			if dec.Skip() != nil {
+				return VersionPage{}, badAnswer
+			}
+		}
+	}
+	if !truncated {
+		p.NextKeyMarker, p.NextVersionIDMarker = "", ""
+	} else if p.NextKeyMarker == "" {
+		return VersionPage{}, errors.New("objstore list versions: a truncated answer without a key marker")
 	}
 	return p, nil
 }

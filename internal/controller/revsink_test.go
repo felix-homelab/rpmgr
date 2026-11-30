@@ -213,7 +213,7 @@ func TestRestore_ReadsS3Sink(t *testing.T) {
 	if _, err := revlog.NewSink(b).Ship(logPath, "ctn_a"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := controller.ReadSource(t.Context(), rl.Sink, rl)
+	got, _, err := controller.ReadSource(t.Context(), rl.Sink, rl)
 	if err != nil || len(got) != 3 || got[2].Subject != "ses_3" {
 		t.Fatalf("read: %v, %v", got, err)
 	}
@@ -221,11 +221,11 @@ func TestRestore_ReadsS3Sink(t *testing.T) {
 	if err := b.CreateIfAbsent(revlog.Key(5), []byte("{}\n")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := controller.ReadSource(t.Context(), rl.Sink, rl); !errors.Is(err, revlog.ErrBroken) {
+	if _, _, err := controller.ReadSource(t.Context(), rl.Sink, rl); !errors.Is(err, revlog.ErrBroken) {
 		t.Errorf("a sink with a gap: %v", err)
 	}
 	// Without the store in the boot file there is nothing to read it with.
-	if _, err := controller.ReadSource(t.Context(), rl.Sink, config.RevocationLog{}); err == nil || !strings.Contains(err.Error(), "revocation_log.s3") {
+	if _, _, err := controller.ReadSource(t.Context(), rl.Sink, config.RevocationLog{}); err == nil || !strings.Contains(err.Error(), "revocation_log.s3") {
 		t.Errorf("no store configured: %v", err)
 	}
 }
@@ -306,4 +306,119 @@ func TestOpenRevocationSink_LockDays(t *testing.T) {
 			}
 		})
 	}
+}
+
+// shipLocked ships three entries to the S3 sink of rl with Object Lock, as the controller does.
+func shipLocked(t *testing.T, rl config.RevocationLog) {
+	t.Helper()
+	b, err := controller.OpenRevocationSink(t.Context(), rl, logTo(&bytes.Buffer{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "revocations.log")
+	l, err := revlog.Open(logPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"ses_1", "ses_2", "ses_3"} {
+		if _, err := l.Append(revlog.Entry{Kind: revlog.SessionRevoked, Subject: s}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := revlog.NewSink(b).Ship(logPath, "ctn_a"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRestore_ReadsOriginalVersions (issue #1239): with revocation_log.s3.lock_days a restore reads
+// the first version of each sink object and raises a finding for a current version that differs;
+// without it, it reads current versions only.
+func TestRestore_ReadsOriginalVersions(t *testing.T) {
+	setup := func(t *testing.T, lockDays int) (*objstoretest.Server, config.RevocationLog) {
+		s := objstoretest.New(t)
+		rl := s3Boot(t, s.Target())
+		rl.S3.LockDays = lockDays
+		shipLocked(t, rl)
+		return s, rl
+	}
+	subjects := func(es []revlog.Entry) string {
+		var out []string
+		for _, e := range es {
+			out = append(out, e.Subject)
+		}
+		return strings.Join(out, " ")
+	}
+	key := "revocations/" + revlog.Key(2)
+
+	t.Run("an overwritten object", func(t *testing.T) {
+		s, rl := setup(t, 30)
+		s.Overwrite(key, []byte(`{"seq":2}`))
+		got, findings, err := controller.ReadSource(t.Context(), rl.Sink, rl)
+		if err != nil || subjects(got) != "ses_1 ses_2 ses_3" {
+			t.Fatalf("read: %q, %v", subjects(got), err)
+		}
+		if len(findings) != 1 || !strings.Contains(findings[0], revlog.Key(2)) {
+			t.Errorf("findings %v", findings)
+		}
+	})
+
+	t.Run("a delete marker", func(t *testing.T) {
+		s, rl := setup(t, 30)
+		s.Hide("revocations/" + revlog.Key(3))
+		got, findings, err := controller.ReadSource(t.Context(), rl.Sink, rl)
+		if err != nil || subjects(got) != "ses_1 ses_2 ses_3" || len(findings) != 1 || !strings.Contains(findings[0], "delete marker") {
+			t.Errorf("read: %q, %v, %v", subjects(got), findings, err)
+		}
+	})
+
+	t.Run("one version each", func(t *testing.T) {
+		_, rl := setup(t, 30)
+		got, findings, err := controller.ReadSource(t.Context(), rl.Sink, rl)
+		if err != nil || subjects(got) != "ses_1 ses_2 ses_3" || len(findings) != 0 {
+			t.Errorf("read: %q, %v, %v", subjects(got), findings, err)
+		}
+	})
+
+	t.Run("without Object Lock the current versions are read", func(t *testing.T) {
+		s, rl := setup(t, 0)
+		s.Hide("revocations/" + revlog.Key(3))
+		got, findings, err := controller.ReadSource(t.Context(), rl.Sink, rl)
+		if err != nil || subjects(got) != "ses_1 ses_2" || len(findings) != 0 {
+			t.Errorf("read: %q, %v, %v", subjects(got), findings, err)
+		}
+	})
+
+	t.Run("the permissions are named", func(t *testing.T) {
+		s, rl := setup(t, 30)
+		s.DenyListVersions = true
+		if _, _, err := controller.ReadSource(t.Context(), rl.Sink, rl); !errors.Is(err, revlog.ErrListVersionsDenied) || !strings.Contains(err.Error(), "s3:ListBucketVersions") {
+			t.Errorf("listing denied: %v", err)
+		}
+		s.DenyListVersions, s.DenyGetVersion = false, true
+		if _, _, err := controller.ReadSource(t.Context(), rl.Sink, rl); !errors.Is(err, revlog.ErrGetVersionDenied) || !strings.Contains(err.Error(), "s3:GetObjectVersion") {
+			t.Errorf("read denied: %v", err)
+		}
+	})
+
+	t.Run("findings reach the restore review", func(t *testing.T) {
+		s, rl := setup(t, 30)
+		s.Overwrite(key, []byte(`{"seq":2}`))
+		backup := filepath.Join(t.TempDir(), "backup.log")
+		if _, err := revlog.Open(backup, nil); err != nil {
+			t.Fatal(err)
+		}
+		newer, review, err := controller.SinceBackup(t.Context(), backup, filepath.Join(t.TempDir(), "none"), []string{rl.Sink}, rl)
+		if err != nil || len(newer) != 3 {
+			t.Fatalf("since backup: %d entries, %v", len(newer), err)
+		}
+		if len(review) != 1 || !strings.Contains(review[0], rl.Sink) || !strings.Contains(review[0], "overwritten") {
+			t.Errorf("review %v", review)
+		}
+		// A sink that cannot be read adds its error, and the entries of the other sources stay.
+		s.DenyListVersions = true
+		_, review, err = controller.SinceBackup(t.Context(), backup, filepath.Join(t.TempDir(), "none"), []string{rl.Sink}, rl)
+		if err != nil || len(review) != 1 || !strings.Contains(review[0], "s3:ListBucketVersions") {
+			t.Errorf("denied: review %v, %v", review, err)
+		}
+	})
 }

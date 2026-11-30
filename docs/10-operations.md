@@ -926,7 +926,9 @@ service that still runs the previous binary, with the command that restarts it.
     under the prefix and may not delete or overwrite; as a PUT permission includes overwrite, set
     `lock_days` and enable Object Lock on the bucket: a locked entry cannot be removed, and a
     rewrite stays recoverable as an earlier version; a running replica detects it as a break, and a
-    restore reads current versions ([04](04-security.md#revocation-log)). The store must support a
+    restore reads the first version of each entry and reports a current version that differs as a
+    finding in the restore review, which needs `s3:ListBucketVersions` and `s3:GetObjectVersion`
+    as well ([04](04-security.md#revocation-log)). The store must support a
     conditional create (`If-None-Match: *`): the controller creates the object
     `_probe/conditional-create` twice at start and refuses to start when the second create
     succeeds, or the store does not know the header, so a store of that kind is never written to.

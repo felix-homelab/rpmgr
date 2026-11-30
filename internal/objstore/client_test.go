@@ -407,3 +407,113 @@ func TestPutLockSendsChecksum(t *testing.T) {
 		t.Errorf("a write without a lock sends a checksum: %q", h)
 	}
 }
+
+const versionsXML = `<?xml version="1.0"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>bkt</Name><IsTruncated>true</IsTruncated><NextKeyMarker>b</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>
+<DeleteMarker><Key>a</Key><VersionId>m2</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-02T00:00:00.000Z</LastModified></DeleteMarker>
+<Version><Key>a</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified><Size>3</Size></Version>
+<CommonPrefixes><Prefix>x/</Prefix></CommonPrefixes>
+</ListVersionsResult>`
+
+// TestListVersions: versions and delete markers come in the store's order, the request carries the
+// markers, and a denied or malformed answer is an error.
+func TestListVersions(t *testing.T) {
+	s := &store{objs: map[string][]byte{}}
+	c := newTLSClient(t, s, nil)
+	ctx := context.Background()
+	s.fail = func(w http.ResponseWriter, r *http.Request) bool { fmt.Fprint(w, versionsXML); return true }
+	p, err := c.ListVersions(ctx, "pre/", "k", "vid", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Versions) != 2 || p.Versions[0] != (Version{Key: "a", VersionID: "m2", IsLatest: true, DeleteMarker: true,
+		LastModified: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}) || p.Versions[1].DeleteMarker || p.Versions[1].VersionID != "v1" || p.Versions[1].IsLatest {
+		t.Errorf("versions %+v", p.Versions)
+	}
+	if p.NextKeyMarker != "b" || p.NextVersionIDMarker != "v1" {
+		t.Errorf("markers %q %q", p.NextKeyMarker, p.NextVersionIDMarker)
+	}
+	q := s.reqs[len(s.reqs)-1].URL.Query()
+	if _, ok := q["versions"]; !ok || q.Get("prefix") != "pre/" || q.Get("key-marker") != "k" || q.Get("version-id-marker") != "vid" || q.Get("max-keys") != "5" {
+		t.Errorf("query %v", q)
+	}
+	// A version-id-marker without a key-marker is not sent.
+	if _, err := c.ListVersions(ctx, "", "", "vid", 0); err != nil {
+		t.Fatal(err)
+	}
+	if q := s.reqs[len(s.reqs)-1].URL.Query(); q.Get("version-id-marker") != "" || q.Get("max-keys") != "1000" {
+		t.Errorf("query %v", q)
+	}
+
+	bad := map[string]func(w http.ResponseWriter, r *http.Request) bool{
+		"denied":     func(w http.ResponseWriter, r *http.Request) bool { xmlError(w, 403, "AccessDenied", "no"); return true },
+		"not xml":    func(w http.ResponseWriter, r *http.Request) bool { fmt.Fprint(w, "not xml"); return true },
+		"other root": func(w http.ResponseWriter, r *http.Request) bool { fmt.Fprint(w, "<ListBucketResult/>"); return true },
+		"cut off": func(w http.ResponseWriter, r *http.Request) bool {
+			fmt.Fprint(w, "<ListVersionsResult><Version><Key>a")
+			return true
+		},
+		"truncated, no": func(w http.ResponseWriter, r *http.Request) bool {
+			fmt.Fprint(w, "<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>")
+			return true
+		},
+		"no version id": func(w http.ResponseWriter, r *http.Request) bool {
+			fmt.Fprint(w, "<ListVersionsResult><Version><Key>a</Key></Version></ListVersionsResult>")
+			return true
+		},
+	}
+	for name, f := range bad {
+		s.fail = f
+		if _, err := c.ListVersions(ctx, "", "", "", 0); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	s.fail = bad["denied"]
+	var oe *Error
+	if _, err := c.ListVersions(ctx, "", "", "", 0); !errors.As(err, &oe) || oe.Status != 403 {
+		t.Errorf("denied: %v", err)
+	}
+	// An answer that is not truncated carries no markers on.
+	s.fail = func(w http.ResponseWriter, r *http.Request) bool {
+		fmt.Fprint(w, "<ListVersionsResult><IsTruncated>false</IsTruncated><NextKeyMarker>x</NextKeyMarker></ListVersionsResult>")
+		return true
+	}
+	if p, err := c.ListVersions(ctx, "", "", "", 0); err != nil || p.NextKeyMarker != "" || len(p.Versions) != 0 {
+		t.Errorf("last page: %+v, %v", p, err)
+	}
+}
+
+// TestGetVersion: a version is read by its ID, and the arguments are checked.
+func TestGetVersion(t *testing.T) {
+	s := &store{objs: map[string][]byte{}}
+	c := newTLSClient(t, s, nil)
+	ctx := context.Background()
+	s.fail = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Query().Get("versionId") == "v1" {
+			fmt.Fprint(w, "first")
+		} else {
+			xmlError(w, 403, "AccessDenied", "no")
+		}
+		return true
+	}
+	if b, err := c.GetVersion(ctx, "k", "v1"); err != nil || string(b) != "first" {
+		t.Errorf("get: %q, %v", b, err)
+	}
+	var oe *Error
+	if _, err := c.GetVersion(ctx, "k", "v2"); !errors.As(err, &oe) || oe.Status != 403 {
+		t.Errorf("denied: %v", err)
+	}
+	if _, err := c.GetVersion(ctx, "k", ""); err == nil {
+		t.Error("an empty version ID accepted")
+	}
+	if _, err := c.GetVersion(ctx, "", "v1"); err == nil {
+		t.Error("an empty key accepted")
+	}
+	s.fail = func(w http.ResponseWriter, r *http.Request) bool {
+		_, _ = w.Write(bytes.Repeat([]byte("x"), MaxObject+1))
+		return true
+	}
+	if _, err := c.GetVersion(ctx, "k", "v1"); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("oversize: %v", err)
+	}
+}

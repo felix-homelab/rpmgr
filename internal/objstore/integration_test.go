@@ -173,6 +173,55 @@ func TestStore(t *testing.T) {
 		}
 	})
 
+	t.Run("versions", func(t *testing.T) {
+		// A plain PUT to a locked key succeeds and becomes the current version; a plain DELETE adds a
+		// delete marker. The original stays, and ListVersions and GetVersion reach it.
+		c := open("locked")
+		until := time.Now().Add(time.Hour)
+		first, err := c.Put(ctx, "ver/0001", []byte("original"), PutOptions{IfNoneMatch: true, LockMode: "COMPLIANCE", RetainUntil: until})
+		if err != nil || first == "" {
+			t.Fatalf("locked put: version %q, %v", first, err)
+		}
+		if err := put(ctx, c, "ver/0001", []byte("overwrite"), PutOptions{}); err != nil {
+			t.Fatalf("a plain put to a locked key: %v", err)
+		}
+		if _, err := c.Put(ctx, "ver/0002", []byte("two"), PutOptions{IfNoneMatch: true, LockMode: "COMPLIANCE", RetainUntil: until}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Delete(ctx, "ver/0002", ""); err != nil {
+			t.Fatalf("a plain delete: %v", err)
+		}
+		var got []Version
+		for km, vm := "", ""; ; {
+			p, err := c.ListVersions(ctx, "ver/", km, vm, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, p.Versions...)
+			if km, vm = p.NextKeyMarker, p.NextVersionIDMarker; km == "" {
+				break
+			}
+		}
+		var marks, originals int
+		for _, v := range got {
+			if v.DeleteMarker {
+				marks++
+			}
+			if v.VersionID == first {
+				originals++
+			}
+		}
+		if len(got) != 4 || marks != 1 || originals != 1 || got[0].Key != "ver/0001" || !got[0].IsLatest || got[1].VersionID != first {
+			t.Fatalf("versions %+v", got)
+		}
+		if b, err := c.GetVersion(ctx, "ver/0001", first); err != nil || string(b) != "original" {
+			t.Errorf("the original: %q, %v", b, err)
+		}
+		if b, err := c.Get(ctx, "ver/0001"); err != nil || string(b) != "overwrite" {
+			t.Errorf("the current version: %q, %v", b, err)
+		}
+	})
+
 	t.Run("wrong secret", func(t *testing.T) {
 		c, _ := New(Config{Endpoint: endpoint, Region: "us-east-1", Bucket: "plain", Credentials: creds("itadmin", "wrong-password-1")})
 		err := put(ctx, c, "k", nil, PutOptions{})

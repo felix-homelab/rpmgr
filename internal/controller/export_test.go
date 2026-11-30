@@ -208,3 +208,6 @@ func RotationStatusOf(ctx context.Context, db *store.DB, now time.Time) (Rotatio
 }
 
 var ReadSource = readSource
+
+// SinceBackup is sinceBackup for tests.
+var SinceBackup = sinceBackup

@@ -2575,11 +2575,29 @@ Checkpoints prove tampering but cannot restore content, so revocations get their
     A locked entry cannot be removed before the lock ends, but a plain PUT to its key still
     succeeds and becomes the current version, and a DELETE adds a delete marker; the original
     stays in the bucket as an earlier version. A listing and a read see current versions only, so
-    a running replica finds a rewrite below its verified prefix as a break, and a restore reads
-    the current versions. Without `lock_days` nothing keeps the original unless the bucket is
-    versioned. A write with retention headers carries `x-amz-checksum-sha256`, which AWS requires
-    [V VB-24](13-roadmap.md#verification-backlog). A restore that reads the original version of
-    each object is [T] ([#1239](https://github.com/felix-homelab/rpmgr/issues/1239)).
+    a running replica finds a rewrite below its verified prefix as a break. Without `lock_days`
+    nothing keeps the original unless the bucket is versioned. A write with retention headers
+    carries `x-amz-checksum-sha256`, which AWS requires
+    [V VB-24](13-roadmap.md#verification-backlog).
+  - **Restore from a locked sink** (slice 9.2, #1239). With `revocation_log.s3.lock_days` set in
+    the boot file, `rpmgr restore` lists the versions of the objects under the prefix and reads the
+    **first** version of each key by its version ID, never a later one, so that an overwrite or a
+    delete marker put on a key by someone who can write under the prefix does not replace the
+    entry. A key's first version is the last the store lists for it; a listing that does not start
+    with the current version, or does not list a key's versions newest first by their modification
+    time, fails the read rather than guess [V VB-32](13-roadmap.md#verification-backlog). A key
+    with more than one version also has its current version read and compared with the first. A
+    current version that differs, a delete marker on top, and a key whose first version is a delete
+    marker (there is no original to read) are **findings**: each goes into the restore review, as
+    an unreadable source does, so that the restore fails closed until the review is confirmed
+    ([10](10-operations.md#backup-and-restore)); the entries read are those of the first
+    versions. A second version with the same bytes is no finding. The hash chain is verified over
+    the first versions as before. The credentials then need `s3:ListBucketVersions` on the bucket
+    and `s3:GetObjectVersion` under the prefix besides those above; a 403 on either is an error
+    that names the missing permission. The setting is the boot file's: a restore that reads the old
+    sink of another bucket reads it as the boot file says. Without `lock_days` a restore reads
+    current versions, since without a lock anyone who may overwrite may also delete the original
+    version. An intermediate version, between the first and the current, is not read.
   - **The probe.** At start the controller probes the store: it creates the one object
     `<prefix>/_probe/conditional-create` with `If-None-Match: *` and creates it again. A store that
     does not refuse the second with 412 (a 412 on the first already proves it), or answers 400 or
