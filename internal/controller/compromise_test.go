@@ -526,14 +526,14 @@ func TestReplaceCompromisedRoot_RestoreWithABrokenLocalLog(t *testing.T) {
 	}
 	state := compromiseState(t, h)
 	// Broken after the markers: they are read from the verified part.
-	if err := os.WriteFile(logPath, append(slices.Clone(good), []byte("{\"seq\": 99, not json\n")...), 0o640); err != nil {
+	if err := os.WriteFile(logPath, append(slices.Clone(good), []byte("{\"seq\": 99, not json\n")...), 0o640); err != nil { //nolint:gosec // G703: a path of the test
 		t.Fatal(err)
 	}
 	if _, err := controller.Restore(ctx, controller.RestoreOptions{ConfigPath: h.cfg, Archive: before}); !errors.Is(err, controller.ErrOlderThanRootChange) {
 		t.Fatalf("a restore with a log broken after the marker = %v", err)
 	}
 	// Broken before any marker: nothing to read.
-	if err := os.WriteFile(logPath, []byte("not a revocation log\n"), 0o640); err != nil {
+	if err := os.WriteFile(logPath, []byte("not a revocation log\n"), 0o640); err != nil { //nolint:gosec // G703: a path of the test
 		t.Fatal(err)
 	}
 	_, err = controller.Restore(ctx, controller.RestoreOptions{ConfigPath: h.cfg, Archive: before})
