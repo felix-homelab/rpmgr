@@ -122,6 +122,7 @@ rpmgr controller <command>
 | Command | What it does |
 |---|---|
 | [`rpmgr controller init`](#rpmgr-controller-init) | Initialise a controller: boot file, KEK, database, trust domain and CA |
+| [`rpmgr controller adopt-state`](#rpmgr-controller-adopt-state) | Make this host the PostgreSQL controller's: its node ID and revocation log |
 
 | Flag | Default | Description |
 |---|---|---|
@@ -141,6 +142,19 @@ rpmgr controller init [flags]
 | `--kek-path string` |  | KEK file of a new boot file with --kek-source file (default /etc/rpmgr/kek) |
 | `--kek-source string` |  | KEK source of a new boot file: systemd-credential or file (default systemd-credential from systemd 250, else file) |
 | `--public-url string` |  | https URL of the web UI and API; needed when the boot file does not exist |
+
+## rpmgr controller adopt-state
+
+Make this host the PostgreSQL controller's: its node ID and revocation log.
+
+```text
+rpmgr controller adopt-state [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config string` |  | the controller's boot file, or all-in-one's (default $RPMGR_CONFIG, else /etc/rpmgr/controller.yaml, else /etc/rpmgr/all-in-one.yaml) |
+| `--old-host-lost` |  | confirm that the old controller host will not run the controller again (required); the database then refuses it |
 
 ## rpmgr gateway
 
@@ -574,7 +588,8 @@ rpmgr restore <command>
 | `--config string` |  | the controller's boot file, or all-in-one's (default $RPMGR_CONFIG, else /etc/rpmgr/controller.yaml, else /etc/rpmgr/all-in-one.yaml) |
 | `--dns-disabled` |  | set every managed DNS zone to disabled instead of held, for a copy that must never touch production DNS |
 | `--in string` |  | the archive of rpmgr backup (required) |
-| `--revocation-log value` |  | the revocation-log sink directory, or a replica's revocations.log; repeat for each (default the state directory's revocations.log) |
+| `--replaces string` |  | the boot file, or SQLite file, of the database a restore into a new PostgreSQL database replaces: the restore refuses while a controller holds its lock; without it, stop every controller yourself first |
+| `--revocation-log value` |  | the revocation-log sink, a directory or an s3://\<bucket>/\<prefix> URL read with the boot file's revocation_log.s3, or a replica's revocations.log; repeat for each (default the state directory's revocations.log; required for a restore into PostgreSQL) |
 | `--stage-dir string` |  | where the restore does its SQLite work: a directory you own with mode 0700 that no one else can write (default a new private directory under the temporary one); the root updater passes /var/lib/rpmgr-update/restore |
 
 ## rpmgr restore confirm
@@ -631,6 +646,8 @@ rpmgr ca <command>
 | [`rpmgr ca offline-root`](#rpmgr-ca-offline-root) | Move the root's key into a passphrase file and out of the database |
 | [`rpmgr ca sign-intermediate`](#rpmgr-ca-sign-intermediate) | Sign a request for an intermediate with the offline root, on the offline host |
 | [`rpmgr ca import-intermediate`](#rpmgr-ca-import-intermediate) | Import the intermediate the offline root signed |
+| [`rpmgr ca new-root`](#rpmgr-ca-new-root) | Rotate the root by cross-signing, or replace a compromised one: make the new root and its intermediate |
+| [`rpmgr ca drop-root`](#rpmgr-ca-drop-root) | Drop the old root of a rotation from the trust bundle |
 
 ## rpmgr ca status
 
@@ -682,8 +699,9 @@ rpmgr ca sign-intermediate [flags]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--csr ca rotate-intermediate --csr-out` |  | the request that ca rotate-intermediate --csr-out wrote |
+| `--csr ca rotate-intermediate --csr-out` |  | the request that ca rotate-intermediate --csr-out or \`ca new-root --csr-out\` wrote |
 | `--key-sha256 ca status` |  | the SHA-256 of the key the request must carry, as ca status and \`ca rotate-intermediate --csr-out\` show it; required with --yes |
+| `--kind string` | `intermediate` | intermediate, or cross-root for the request of a new root that ca new-root --csr-out wrote |
 | `--out string` |  | the certificate to write, which must not exist |
 | `--passphrase-file string` |  | read the passphrase from this file (mode 0600) instead of asking for it |
 | `--root-file ca offline-root` |  | the root file that ca offline-root wrote |
@@ -701,6 +719,39 @@ rpmgr ca import-intermediate [flags]
 |---|---|---|
 | `--config string` |  | the controller's boot file, or all-in-one's (default $RPMGR_CONFIG, else /etc/rpmgr/controller.yaml, else /etc/rpmgr/all-in-one.yaml) |
 | `--in ca sign-intermediate` |  | the certificate that ca sign-intermediate wrote |
+
+## rpmgr ca new-root
+
+Rotate the root by cross-signing, or replace a compromised one: make the new root and its intermediate.
+
+```text
+rpmgr ca new-root [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--abort` |  | give up a rotation that waits for the offline root's signatures and has not moved issuing: remove the new root and intermediate |
+| `--compromised` |  | the root leaked: replace it within the trust domain with no cross-certificate, end every old CA key, revoke every certificate and write a re-enrollment token per connector and gateway to --tokens-out; every agent must enroll again (a hard cut of the data plane). Needs every controller stopped |
+| `--config string` |  | the controller's boot file, or all-in-one's (default $RPMGR_CONFIG, else /etc/rpmgr/controller.yaml, else /etc/rpmgr/all-in-one.yaml) |
+| `--csr-out string` |  | with an offline old root: write the request for the new root to this new file, and the one for the new intermediate to the file with the suffix .intermediate (never overwritten) |
+| `--token-ttl duration` |  | with --compromised: how long the tokens last (default 168h0m0s) |
+| `--tokens-out string` |  | with --compromised: the new file (mode 0600, never overwritten) that receives the re-enrollment tokens |
+| `--yes` |  | with --compromised: do not ask for the confirmation |
+
+## rpmgr ca drop-root
+
+Drop the old root of a rotation from the trust bundle.
+
+```text
+rpmgr ca drop-root [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config string` |  | the controller's boot file, or all-in-one's (default $RPMGR_CONFIG, else /etc/rpmgr/controller.yaml, else /etc/rpmgr/all-in-one.yaml) |
+| `--force` |  | drop before the overlap has passed; accepted only while no enabled agent lacks the new root, counting every one seen within the longest a leaf and the Reauth grace reach back, so one that was offline across the switch counts too |
+| `--strand-stragglers` |  | after the overlap, drop the old root although enabled agents still lack the new one; they have to re-enroll, and it asks first |
+| `--yes` |  | do not ask for the confirmation --strand-stragglers needs |
 
 ## rpmgr kek
 

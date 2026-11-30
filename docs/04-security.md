@@ -489,13 +489,19 @@ same trust domain as R1 (the URI SAN `spiffe://<td>`).
 
 1. `rpmgr ca new-root` makes R2 (ECDSA P-256, 10 years), X, the first intermediate I2 under R2, and
    **Y, a certificate for I2's key that R1 signs**: an ordinary intermediate (`pathlen=0`, the
-   same name constraints). R2 is stored sealed with `status = next`. With R1 offline the command
-   takes `--csr-out <file>` and stops after it made the requests for R2 and I2; X is signed with
-   `rpmgr ca sign-intermediate --kind cross-root` and Y with the same command as any intermediate,
-   and both are imported with `rpmgr ca import-intermediate`. The import of X checks that its
-   **Subject and SubjectKeyId equal R2's byte for byte**, that its key is R2's, that R1 signed
-   it, that it is a CA with `pathlen` of at least 1 and valid within R1's lifetime; Y is checked
-   as any intermediate.
+   same name constraints). R2 has R1's Subject and its own key, which the controller seals like any
+   CA key, so R2 is online until `rpmgr ca offline-root` takes it out. With R1 online the command
+   signs X and Y itself and **moves issuing to R2 in the same transaction** (step 4). With R1
+   offline the keys are sealed with `status = next` and the command takes `--csr-out <file>`: it
+   writes the request for R2 to `<file>` and the request for I2 to `<file>.intermediate` (neither
+   may exist), and stops. X is signed with `rpmgr ca sign-intermediate --kind cross-root` and Y
+   with the same command as any intermediate, both on the offline host, and both are imported with
+   `rpmgr ca import-intermediate`; the import needs no KEK, so **the rotation job moves issuing**
+   within the hour after both are in. Asking `new-root --csr-out` again while they wait writes
+   nothing and shows the same requests. The import of X checks that its **Subject and SubjectKeyId
+   equal R2's byte for byte**, that its key is R2's, that R1 signed it, that it is a CA with
+   `pathlen` of at least 1 and valid within R1's lifetime; Y is checked as any intermediate. Until
+   issuing has moved, neither a second `new-root` nor a rotation of the intermediate is accepted.
 2. The **bundle is {R1, R2, X}**: it goes in `Welcome` and in every snapshot
    ([03](03-connections.md#trust-roots-in-welcome-and-snapshots)). X is only how an agent learns
    R2; it is no link of any chain. Go counts the path length of a root, and R1 allows one
@@ -504,13 +510,24 @@ same trust domain as R1 (the URI SAN `spiffe://<td>`).
    `leaf ← Y ← R1`.
 3. **Agents take R2.** The `Hello` digest shows who holds which roots; the UI and `rpmgr ca status`
    list the stragglers.
-4. **Issuing moves to R2** at once: from then the rotation job issues leaves from I2, and every
+4. **Issuing moves to R2**: R2 and I2 become active; R1 stays as the root of the overlap, which the
+   database marks with its status and the time the overlap began, and I1 as a retired intermediate
+   that keeps verifying its leaves. A next config-signing key and a next audit-checkpoint key are
+   made that I2 issues, so that what agents verify snapshots and deny-lists with chains to R2 as
+   well as, through Y, to R1. Connected agents get their certificates with their next `Welcome`,
+   which every renewal brings; the active signing keys stay active through the overlap, because an
+   agent cannot verify a snapshot that a key it does not know signed. The drop makes the next keys
+   active in its own transaction, and the old ones are retired and no longer delivered once they
+   chain to no root of the bundle. The change is a configuration change: it gets a revision, which
+   orders the bundle for the agents. From then the rotation job issues leaves from I2, and every
    chain the controller presents or hands out (`Enroll`, `Renew`, `Reauth`, the node's own, and so
    an agent's own chain to its peers, [Trust domain and identities](#trust-domain-and-identities))
    carries **both I2 and Y**. A verifier finds `leaf ← I2 ← R2` or `leaf ← Y ← R1`, whichever root
    it holds. An agent that is offline, or that never learns R2, verifies through Y until R1 is
    dropped, and learns R2 when it reconnects, also at `Reauth`. The same holds for each intermediate
-   issued during the overlap: R1 signs a certificate for it too.
+   issued during the overlap would need R1's signature too, so **no intermediate is rotated during
+   the overlap**: `rpmgr ca rotate-intermediate` is refused and the schedule skips it until R1 is
+   dropped; an intermediate lives a year, a half-life is months away.
 5. **R1 is dropped** by the same job, or by `rpmgr ca drop-root`, only when **the longest agent leaf
    lifetime plus the Reauth grace period** (7 + 30 days with the defaults) has passed since step 4,
    so an agent that was offline can still reauthenticate. The command before then is refused, with
@@ -520,7 +537,26 @@ same trust domain as R1 (the URI SAN `spiffe://<td>`).
    agent without the capability `trust.roots` can never learn R2, and the alert names it and the
    choices, which are to update it, to re-enroll it, to decommission it, or `rpmgr ca drop-root
    --strand-stragglers` to drop R1 and let it re-enroll [D181](14-open-decisions.md#engineering).
-   The bundle becomes {R2}, R1, its intermediates and Y are `retired`.
+   The alert is the error line "root rotation stalled" the job logs at each run, and the stragglers
+   `rpmgr ca status` lists. The longest agent leaf lifetime and the Reauth grace period are those of
+   the instance settings when issuing moved, which fix the earliest drop date; a later change of the
+   settings can lengthen the overlap but never shorten it. A **straggler** is an enabled gateway or
+   connector whose session was seen since issuing moved and whose `Hello` digest is not that of R2
+   alone or of R2 with R1: it holds no R2, or it announced no `trust.roots`. For `--force`, which
+   drops before the date, the stragglers are counted from further back: every enabled agent seen
+   within the overlap before the drop, so one that was offline across the switch and may still renew
+   through R1 holds a forced drop back. A disabled agent that lacks R2 holds nothing back, but
+   `rpmgr ca status` and the drop name it, as it must re-enroll before it can connect again. A drop
+   re-checks the date and the stragglers in its own transaction. The bundle becomes {R2}, R1 is
+   `retired`, and I1 and Y no longer chain to a root of the bundle, so neither is loaded or sent;
+   the keys of R1, I1 and of every signing key that chained to R1 are wiped from the database. The
+   audit entry of the drop records a drop before the date (`--force`) and the enabled agents that
+   `--strand-stragglers` left without R2, by identifier. The drop is refused when an active signing
+   key chains to R1 and no next key under I2 can replace it. **An agent enrolled during the overlap
+   pins R1**: install commands and `rpmgr ca status` show R1's pin until it is dropped, `Enroll`
+   returns the whole bundle, and the agent then holds both roots and verifies the snapshots signed
+   under either; R2's pin is for after the drop. `rpmgr ca drop-root --strand-stragglers` is
+   accepted only after the overlap.
 
 **What an agent keeps.** The pinned root, and an offered certificate only as a root when all of
 these hold: it is a CA certificate whose own signature verifies and that is valid now; its only
@@ -540,13 +576,22 @@ an attacker nothing. The agent writes the new set to `roots.pem` atomically (a t
 reloads its trust and **re-pins**: the set of SPKI hashes it trusts is the file's. The signatures
 of snapshots and deny-lists are checked against **every root it holds**, so once R1 is dropped
 they still verify under R2. The control session and the connector's dial to a gateway use the new
-set at once; a gateway's listener keeps the roots it started with until it restarts. A root
-learned from a `Welcome` or from a snapshot ends the control session once, so that the
-reconnect's `Hello` reports the new digest. It removes a root only when an authenticated bundle no
-longer lists it and another root it keeps verified the chain of the session that said so. **That
-removal is not built yet; when it is, a replayed older snapshot or a stale replica must not add a
-dropped root again while its cross-certificate is still valid**, for instance by taking roots only
-from a snapshot that is newer than the one that dropped it.
+set at once. A gateway's listener, the connectors' dial to it and the controller's agent listener
+take the roots the process trusts at each handshake, so R2 is accepted before R1 is dropped and
+R1 is refused after, with no restart. A root learned from a `Welcome` or from a snapshot ends the
+control session once, so that the reconnect's `Hello` reports the new digest.
+
+**What an agent drops.** A root, and only a root it holds, when **a snapshot that no longer lists
+it** says so and all of these hold: the snapshot's signature verifies, the snapshot is **newer
+than the one the agent runs** (the same database epoch and a higher `seq`, or a new epoch that the
+`Welcome` announced), the agent runs a snapshot already, so that the first one only adds, at
+least one root the snapshot lists is held, and the snapshot **verifies with the roots that remain
+alone**, so that the root that goes cannot vouch for its own removal. The roots of a snapshot are
+read only after the revision check, so **a replayed older snapshot or a stale replica neither adds
+a dropped root nor drops a newer one**; a dropped root could come back only through a
+cross-certificate from a root held, and R2 signed none for R1. A `Welcome` carries no revision and
+only adds. The kept roots are written to `roots.pem` as an addition is, in order, so that the
+first of them is the pinned root from then on.
 
 ### Root compromise
 
@@ -555,30 +600,99 @@ successor, so no cross-certificate is made, and no agent can learn the new root 
 replacement is a **hard cut of the data plane** until every agent has re-enrolled.
 
 - **`rpmgr ca new-root --compromised`** runs on the controller host, needs the KEK, and refuses
-  while a controller runs (it takes the controller lock, like a restore). In one transaction it
-  makes a new root in the **same trust domain** with a new intermediate and new config-signing and
-  audit-checkpoint keys; sets every older CA key of every kind to `compromised` and wipes its
-  `key_enc`; marks **every issued certificate revoked** with the reason `ca_compromised`; appends
-  one revocation-log entry that names the SPKI hashes of the compromised keys, which a restore
-  applies again to the keys it names; and invalidates unused enrollment tokens. It writes, with
-  `--tokens-out <file>` (mode 0600, never overwriting), one **re-enrollment token** per connector
-  and gateway, which keeps its identity ([Tokens](#tokens)), and prints the new pin.
+  while a controller runs (it takes the controller lock, like a restore). It needs `--tokens-out`
+  and asks for a confirmation unless `--yes` is given. In one configuration transaction it makes a
+  new root in the **same trust domain** with a new intermediate and new config-signing and
+  audit-checkpoint keys; sets **every** older CA key, of any kind and status, to `compromised` and
+  wipes its `key_enc`; marks **every issued certificate** that is neither revoked nor expired
+  revoked with the reason `ca_compromised`; invalidates every unused enrollment token; mints one
+  **re-enrollment token** per connector and gateway, each bound to its agent so that it keeps its
+  identity ([Tokens](#tokens)); appends the audit entry `ca.root_compromised` to every audit chain
+  and signs a checkpoint of each with the new key ([Audit log](#audit-log)); and appends the
+  `root_compromised` markers, one per replaced root, last ([Revocation log](#revocation-log)). The
+  tokens are single-use and last 7 days unless `--token-ttl` says otherwise, at most the longest a
+  token may. They are written, with each agent's role, org, ID and name, to the new file
+  `--tokens-out` (mode 0600, never overwriting). The command prints the new pin and counts, never
+  a token. All-in-one's own gateway and connector and ephemeral connectors get none: they enroll
+  anew. It works in any state of the CA: during a root rotation, with the old root offline, and
+  with a new root that waits for the old root's signature, all of which it ends.
+- **Atomic.** The file is written inside the transaction, before the commit, and removed if the
+  transaction fails, so a file never exists without its tokens being valid, and a failed or
+  interrupted run leaves the database as it was: the old root still issues, nothing is revoked. A
+  run that was interrupted before the commit may leave the file: the next run refuses an existing
+  file, so remove it first. The marker is appended before the commit, so a failure after it leaves
+  a marker for a replacement that did not happen: a restore of a current backup refuses until the
+  command has run again ([Revocation log](#revocation-log)). The keys are sealed before the
+  transaction, and the root's row lock makes two runs take turns.
 - **Refused everywhere the controller can reach**: its own trust is the new root alone, so a
   certificate under the old chain fails on control sessions, `Enroll`, `Reauth`, the
   controller-to-controller listener and the web UI's agent endpoints, and the trust-bundle
   download holds the new root only. An agent that enrolls with the **old pin** finds no root that
-  matches it and stops.
+  matches it and stops, and its token stays unused. An agent that enrolled again holds the new
+  root alone, so a gateway refuses a connector with an old certificate and a connector refuses a
+  gateway with one.
 - **The cut.** Agents trust the old root until they re-enroll, so they cannot connect to the new
   controller and get no snapshot. Their data sessions go on while their certificates last (the
   leaf lifetime of [Leaf certificates](#leaf-certificates)) unless the operator stops the agents
   sooner; an attacker with the old key can mint identities such agents still accept until then.
   The runbook orders the steps ([10](10-operations.md#root-compromise)). Identities, routes and the
-  database stay.
-- **A restore of an older backup.** An archive made before the replacement holds the compromised
-  key as active. A restore that finds an issuer revocation naming an active CA key of the archive
-  **fails closed**: it refuses and changes nothing, and tells the operator to restore a later
-  backup, or to restore this one and run `rpmgr ca new-root --compromised` again before anything
-  connects.
+  database stay. `rpmgr ca status` warns, until each connector and gateway holds a certificate
+  that is neither revoked nor expired, how many have not enrolled again.
+- **A restore of an older backup** is refused. An archive made before the replacement holds the
+  compromised key as active; a restore that finds the `root_compromised` marker of a root the
+  archive still holds as active, in overlap or waiting **refuses and changes nothing**
+  ([Revocation log](#revocation-log)). The way back is a later backup; applying the replacement
+  again would leave the archive with no root that issues, as the new root's key is not in it.
+- **Audit checkpoints of a replaced root.** A checkpoint that a replaced root vouches for counts only
+  **below the replacement**, and is refused (`audit: the checkpoint is signed under a root replaced as
+  compromised …`) otherwise. The signer chooses a checkpoint's time, so a time bound would bound
+  nothing; the bound is a seq, and two things set it, of which the **stricter holds**:
+  1. **A checkpoint of a key that did not leak.** The checkpoint must lie below every checkpoint of
+     the set being verified that a root which was not replaced vouches for. The replacement signs one
+     at exactly the entry that records it, and a chain created after it starts with one. A writer of
+     the database can forge entries and rows but cannot sign for a key it does not hold, so this
+     bound cannot be raised. It is **what holds online**: for a chain's own verification the set is the
+     database's checkpoints of the chain, and for the check of an object-storage sink it is the **sink's
+     own objects**, which a database writer does not control. It holds only once such a checkpoint
+     exists (a chain the replacement could not anchor has none, below).
+  2. **The cutoff.** The seq of the entry `ca.root_compromised` in the chain, kept also in
+     `root_compromises` ([06](06-data-model.md#pki-and-acme)), which audit retention never prunes. The
+     table is not trusted by itself: a row at or after the chain's first remaining entry counts only if
+     the chain holds an entry at exactly that seq that names the root, the cutoff is the smallest seq of
+     any entry that names it, and a row that does not match fails every verification that needs it. A
+     row below the first remaining entry covers only history that retention removed. This bound rests
+     on entries, which past the replacement only the checkpoints it admits protect, so it is **not**
+     proof against a database writer by itself; it is what bounds the rest and the chains with no
+     checkpoint of the new key yet.
+  Every root the run ends gets its cutoff, including one an earlier rotation retired, which the run
+  also marks compromised so that nothing under a leaked key chains to it. So whoever holds the
+  leaked key cannot sign a checkpoint for a head the replacement did not see; what was anchored before
+  the replacement keeps its evidence; the new key's checkpoint at the replacement's entry covers the
+  history before it through the hash chain.
+- **An export that spans the replacement** leaves out the checkpoints of the replaced roots once a
+  checkpoint of the new key at or after the replacement's entry exists, and only for a chain that
+  **verifies online**: for one that does not, nothing is left out and the export fails to verify with
+  the new pin. Nothing it relies on is taken on trust: it omits a checkpoint only if its signature
+  verifies and its head hash is that of the entry it names, and the anchor must match its entry as
+  well; any checkpoint that does not match stays. Where retention cut the chain and the checkpoint
+  just before its first entry is the old root's, that checkpoint cannot be checked against an entry
+  that is gone, so the export starts after the new key's checkpoint, which is its start. It verifies
+  with the **new pin** alone, and proves what any export proves of a chain: the entries link and hash
+  from its start, and the new key's checkpoints match them, so the history before the replacement is
+  anchored by a key that did not leak, as of the replacement (an export cut by retention proves nothing
+  of what is before its start). It proves nothing about the old checkpoints it omits; an export made
+  before the replacement verifies with the old pin and holds them. With the old pin an export made after
+  fails at the checkpoints of the new key, as no cross-certificate links the roots.
+- **A chain that does not verify** is never blessed with a checkpoint of the new key. When the
+  replacement runs, the command verifies every chain first and, for one that fails, still replaces the
+  root (an emergency needs that) and records the entry and cutoff, but signs no checkpoint over it,
+  and says so in the entry's reason and in its output. The checkpoint job does the same afterwards: it
+  signs the head of a chain that is due only if the entries after its last checkpoint verify, and for
+  one that does not it signs nothing and logs an error at each run that finds it due, which is the
+  alert this design has (there is no separate alerting channel for it). An export of such a chain does
+  not verify with the new pin. The leaked key can still re-sign a history it rewrote below the
+  replacement if the database was written to before it, and the checkpoints it signed then no longer
+  match: a copy of the checkpoints in an audit sink is what shows that.
 
 ## Enrollment
 
@@ -2206,7 +2320,9 @@ Security regression tests ([12](12-testing-and-quality.md#security-testing)):
   once retention removed its first entries, from the signed checkpoint just before the first entry
   left. Every checkpoint must verify with a key the CA certified for audit checkpoints at its time,
   and must match its entry while the entry is left, so a chain rewritten under a checkpoint, or a
-  tail cut below one, is found.
+  tail cut below one, is found. The certifying root may be any the CA has had, but a root replaced
+  as compromised counts only for checkpoints below the replacement's entry in the chain
+  ([Root compromise](#root-compromise)).
 - **Phase 1 has no external sink.** Checkpoints are signed and stored in the database and in
   `/var/lib/rpmgr/audit-checkpoints.log`, which is included in every backup. Each line of the file
   carries the signer's certificate, so the file verifies with the CA's root and intermediates
@@ -2324,23 +2440,28 @@ Security regression tests ([12](12-testing-and-quality.md#security-testing)):
 - [R] **Export** (Phase 2, `ExportAudit`): an org's chain, for `audit.read` with a step-up, or the
   instance chain for the Instance Admin with a step-up (`ExportInstanceAudit`). The request is
   audited as `audit.export` before the chain is read, so the export holds its own entry; an export
-  that breaks off, such as one the client abandons, is recorded once more with the result
-  `failure`, and a refused one is recorded as any refusal is, under the method's name. The export
-  is JSON Lines: a header line (format version, chain, first and last seq, the seq of the newest
-  checkpoint, the root's and the signers' certificates),
-  then each entry with every stored field as in its canonical form plus `prev_hash` and `hash`,
-  with each checkpoint in its place. It ends at the newest checkpoint; entries after it are listed
-  as an unanchored tail, flagged so, which a later export anchors. `rpmgr audit verify-export
-  --ca-pin sha256:<base64>` verifies an export offline against the CA root pin alone: links, hashes,
+  that breaks off, such as one the client abandons, is recorded once more with the result `failure`,
+  and a refused one is recorded as any refusal is, under the method's name. The export is JSON
+  Lines: a header line (format version, chain, first and last seq, the seq of the newest checkpoint,
+  the root's and the signers' certificates; an instance that rotated its root adds `roots`, every
+  root it has had, and the cross-certificate of the new root among the intermediates), then each
+  entry with every stored field as in its canonical form plus `prev_hash` and `hash`, with each
+  checkpoint in its place. It ends at the newest checkpoint; entries after it are listed as an
+  unanchored tail, flagged so, which a later export anchors. `rpmgr audit verify-export --ca-pin
+  sha256:<base64>` verifies an export offline against the CA root pin alone: links, hashes,
   checkpoint signatures and their keys' certificates, and that nothing was removed, reordered or
-  edited. The header is not signed. It tells the verifier where to start and end, and the verifier
-  takes the seqs it reports from the verified entries: a first entry that is not the header's
-  `first_seq` is refused. A cut at the start or the end that falls exactly on a checkpoint, with the
-  header adjusted to it, leaves a file that verifies, because every part of it is still signed:
-  cutting leading entries up to a checkpoint, or trailing entries back to an older one. Only a
-  reference from outside shows it, an audit sink or an earlier export that holds the newer seq.
-  Leading entries cut away anywhere else are refused; entries cut from the end are the unanchored
-  tail of an older state, which no signature covers. One export stream runs at most the export deadline
+  edited. Across a root rotation the pin of the **old** root verifies the whole export, trusting the
+  new root through the cross-certificate it signed; the pin of the new root verifies only what was
+  signed under it, since nothing the old root signed proves the new root's own key is not a
+  forgery's. An export without `roots`, from before a rotation, verifies as before. The header is
+  not signed. It tells the verifier where to start and end, and the verifier takes the seqs it
+  reports from the verified entries: a first entry that is not the header's `first_seq` is refused.
+  A cut at the start or the end that falls exactly on a checkpoint, with the header adjusted to it,
+  leaves a file that verifies, because every part of it is still signed: cutting leading entries up
+  to a checkpoint, or trailing entries back to an older one. Only a reference from outside shows it,
+  an audit sink or an earlier export that holds the newer seq. Leading entries cut away anywhere
+  else are refused; entries cut from the end are the unanchored tail of an older state, which no
+  signature covers. One export stream runs at most the export deadline
   ([03](03-connections.md#timeouts-keepalive-and-backoff)), its read transaction with it.
 - **Webhook signatures** (Phase 2) and their maximum age are under
   [Webhooks and the egress guard](#webhooks-and-the-egress-guard-phase-2).
@@ -2362,9 +2483,27 @@ Checkpoints prove tampering but cannot restore content, so revocations get their
 - An append-only **revocation log** records certificate revocations, API-token revocations, member
   removals and role downgrades, session revocations, and **credential supersessions** (password, MFA
   and recovery-code changes; removed shell grants and visitor grants; superseded certificate
-  serials), and, in Phase 2, **issuer revocations**: one entry that names the public-key hashes of
-  the CA keys replaced as compromised ([Root compromise](#root-compromise)), and the marker
-  `root_offline` of [Offline root CA](#offline-root-ca).
+  serials), and, in Phase 2, the **markers of a root change**, each of which names a root by the
+  SHA-256 hash of its public key: `root_offline` ([Offline root CA](#offline-root-ca)),
+  `root_switched` (issuing moved to a new root, and which) and `root_dropped` (the old root left the
+  bundle) of a [Root rotation](#root-rotation), and `root_compromised`, the issuer revocation of a
+  [Root compromise](#root-compromise), which names the replaced root and the root that replaces it.
+- **A marker is appended last in the transaction that changes the root, and the change waits for
+  it.** Unlike a revocation, which never waits, a switch, a drop or a replacement that cannot write
+  its marker is not made: the marker is what lets a restore refuse an older archive. If the commit
+  fails after the append the marker stays, and a restore refuses an archive that is still current
+  until the command is run again; that is the safe way to be wrong.
+- **A restore refuses an archive older than such a marker** and changes nothing. The archive is
+  older when its database, or the archive's own copy of the log, still holds the named root as it
+  was before the change: a root that issues (`root_switched`), a root that issues or sits in the
+  bundle (`root_dropped`, `root_compromised`). It is refused, not repaired, because applying the
+  change again needs keys that the archive does not hold (the new root), and an archive that issues
+  under a root that agents dropped, or under a compromised one, is worse than a restore that fails.
+  The restore names the marker and the root, and says to restore a later backup. The markers come
+  from the archive's log, from this host's own `revocations.log` **whatever logs were given with
+  `--revocation-log`** (a marker not shipped to a sink yet is in it), and from those logs. A restore on
+  another host that has none of the log cannot know of a change: destroy the backups from before a
+  replacement of the root, as for a drop.
 - **Security actions never wait for the log.** A revocation is committed and enforced immediately.
   Its entry is appended in the revoking transaction, before the commit, so a crash cannot commit a
   revocation without its entry; an append that fails is reported and does not stop the revocation.
@@ -2419,16 +2558,60 @@ Checkpoints prove tampering but cannot restore content, so revocations get their
   the controllers' alone.
 - **S3-compatible sink** (Phase 2, slice 9.1). The boot file names it as `revocation_log.sink:
   s3://<bucket>/<prefix>` with `revocation_log.s3.endpoint`, `region` and `credentials_file`, a
-  file of two lines, the access key ID and the secret key, of mode 0600 or 0400
-  ([10](10-operations.md#boot-files)). It uses the object-store client of the audit sink
-  ([08](08-software-stack.md#data)) with the same SigV4 signing. The credentials need to put, get
-  and list under the prefix, and **no delete or overwrite**. At start the controller **probes the
-  store**: it creates an object under `_probe/` twice with `If-None-Match: *`, and a store that
-  does not refuse the second with 412 would overwrite and leave gaps, so the controller **refuses
-  to start** and names the store ([VB-24](13-roadmap.md#verification-backlog)). Probe objects stay,
-  because a delete may be forbidden. A 412 on a log key is the lost race above, not an error; a
-  503, a timeout or a connection error is retried at the next tick and raises the backlog alert;
-  a 403 raises an alert of its own. The credentials appear in no log or error.
+  YAML file with the keys `access_key_id` and `secret_access_key` and nothing else, of mode 0600 or
+  0400, the file of the external audit sink ([10](10-operations.md#boot-files)). The endpoint is an
+  `https://` URL; `http://` is accepted for a loopback address only. It uses the object-store
+  client of the audit sink ([08](08-software-stack.md#data)) with the same SigV4 signing; an object
+  is the key `<prefix>/<seq>`, and the limits are those of
+  [03](03-connections.md#timeouts-keepalive-and-backoff).
+  - **The prefix** is required and is one that nothing else writes to: one foreign object under it
+    is an unexpected key and breaks the chain, so the bucket's root is not allowed, and neither
+    are a `.` or `..` segment, a control character or an empty segment.
+  - **Permissions.** The credentials need to put, get and list under the prefix, and **no delete
+    or overwrite**. A permission to put on S3 includes overwrite, which a policy cannot separate
+    from create, so the controller does not enforce that part. Set `lock_days` of the
+    `revocation_log.s3` section (30 to 3650) to write every entry with Object Lock in compliance
+    mode, as the audit sink does, in a bucket with Object Lock enabled, which needs versioning.
+    A locked entry cannot be removed before the lock ends, but a plain PUT to its key still
+    succeeds and becomes the current version, and a DELETE adds a delete marker; the original
+    stays in the bucket as an earlier version. A listing and a read see current versions only, so
+    a running replica finds a rewrite below its verified prefix as a break, and a restore reads
+    the current versions. Without `lock_days` nothing keeps the original unless the bucket is
+    versioned. A write with retention headers carries `x-amz-checksum-sha256`, which AWS requires
+    [V VB-24](13-roadmap.md#verification-backlog). A restore that reads the original version of
+    each object is [T] ([#1239](https://github.com/felix-homelab/rpmgr/issues/1239)).
+  - **The probe.** At start the controller probes the store: it creates the one object
+    `<prefix>/_probe/conditional-create` with `If-None-Match: *` and creates it again. A store that
+    does not refuse the second with 412 (a 412 on the first already proves it), or answers 400 or
+    501 to the header, would overwrite and leave gaps, so the controller **refuses to start** and
+    names the store. The probe object stays, because a delete may be forbidden, is the same at
+    every start, and the sink's own listing skips it. A store that cannot be asked at start (503,
+    a timeout, a connection error, 403) does not keep the controller from starting, because a
+    revocation never waits for the sink: the shipper probes again before it writes the first
+    entry, and never writes to a store that failed the probe. One found unfit at runtime is logged
+    at Error level, with its reason.
+  - **Answers.** A 412 on a log key is the lost race above, not an error, even when the listing
+    does not show the key yet: the shipper retries, and so it does for a gap at the end of the
+    listing, such as the key after next listed and the next one not yet; the sink is a break
+    when that lasts for the rounds of [03](03-connections.md#timeouts-keepalive-and-backoff), and
+    at once for a gap with a key after it. A 503, a timeout, a connection error or a 403 is retried
+    at the next tick, is logged once, and leaves the entries in the backlog, which raises the
+    alert "revocation log not yet off-host" after 5 min as for any sink. A 403 has no alert of its
+    own: the log line and the status name the reason (refused, unreachable, no conditional create,
+    broken). A listing that repeats a continuation token, does not end or does not run in key order
+    is an error of the round.
+  - **Restore.** `rpmgr restore` reads an `s3://` sink given with `--revocation-log` with the store
+    and the credentials file of the boot file's `revocation_log.s3`. The credentials appear in no
+    log or error.
+  - **A tampered sink.** Whoever can write the bucket can recompute the sink's hashes, which are
+    not keyed. A restore therefore recomputes the hash of the entry inside every sink object and
+    requires it to be the one the object claims, so that a forged entry cannot take the place of
+    another, such as a `root_offline` marker, in the de-duplication by hash; a sink that fails
+    this is a break. **Residual risk:** whoever can write or delete under the prefix can replace
+    any entry k by rewriting the entries k to n with new hashes, and can delete the tail or the
+    whole sink; a restore cannot detect that without an anchor outside the sink. The replicas'
+    own logs, which the restore is given with `--revocation-log`, remain the cross-check, and
+    credentials that only the controllers hold are the mitigation.
 - **Local format.** One line of JSON per entry: sequence number from 1, time, kind, org, subject,
   detail, the covered certificate's `NotAfter` where there is one, actor, the previous entry's hash
   and its own: the SHA-256 of the entry encoded with an empty hash. Text fields hold at most

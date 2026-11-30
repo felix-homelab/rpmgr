@@ -28,6 +28,29 @@ Changes to the design documents are not recorded here: see the git history and t
 
 ### Added
 
+- A controller can run on PostgreSQL: `database.driver: postgres` in the controller's boot file,
+  with `dsn` and, for the password, `password_file` or `password_credential` (never in the DSN)
+  ([Boot files](docs/guide/reference/boot-files.md#postgresql)). Fill an empty database with
+  `rpmgr controller init`, or move a SQLite controller with `rpmgr migrate-db`
+  ([Topologies](docs/guide/install/topologies.md#a-controller-on-postgresql)). One controller runs
+  on a database: a second one is refused by the database's controller lock, and a controller that
+  loses the lock stops. The controller does not start when the server does not answer in time. The
+  Settings page shows the driver, the server and the password's source, never the password. A
+  controller that loses the lock stops writing at once and exits. The node ID and the revocation
+  log stay in `/var/lib/rpmgr` on the controller host; the controller and the commands that use
+  them refuse a host without them (`rpmgr controller adopt-state --old-host-lost` makes them on
+  purpose, and the database then refuses the old host). The controller that takes the database's lock ends the sessions of the one before
+  it, and every write transaction checks a fence epoch on the server, so a stale transaction cannot
+  commit late, whether it ran in a transaction or as a single statement. For now
+  `rpmgr migrate` and `rpmgr kek rotate` refuse a PostgreSQL controller, and an all-in-one stays on
+  SQLite. (#689)
+- `rpmgr backup` and `rpmgr restore` work on a controller on PostgreSQL. The backup copies the
+  database inside one snapshot transaction into the same archive as on SQLite and runs only on the
+  controller host. The restore fills an empty PostgreSQL database from an archive of either engine,
+  takes the controller lock and ends the sessions of an earlier controller first, and makes the
+  host it runs on the controller host: the host of the backup is refused afterwards until
+  `rpmgr controller adopt-state --old-host-lost` is run there
+  ([Backup and restore](docs/guide/operations/backup-and-restore.md#into-postgresql)). (#688)
 - The controller can keep its key-encryption key in a key of Vault or OpenBao Transit:
   `kek.source: kms` with the new `kek.kms` section in the boot file
   ([Boot files](docs/guide/reference/boot-files.md#controller)). The controller reads the key at
@@ -37,6 +60,17 @@ Changes to the design documents are not recorded here: see the git history and t
   latest version of a Transit key after you rotated it there, and `rpmgr kek rotate
   --previous-config <boot file>` moves the KEK between a file or credential and Transit, in either
   direction ([Rotate the KEK](docs/10-operations.md#rotate-the-kek)).
+- The revocation log can be shipped to an S3-compatible bucket instead of a directory:
+  `revocation_log.sink: s3://<bucket>/<prefix>` with the new `revocation_log.s3` section
+  (`endpoint`, `region` and `credentials_file`) in the boot file
+  ([Backup and restore](docs/guide/operations/backup-and-restore.md#an-s3-compatible-sink)). Every
+  entry is created only when its key is free (`If-None-Match: *`), so replicas leave no gap, and at
+  start the controller writes a probe object twice and refuses to start on a store that does not
+  refuse the second write. `rpmgr restore --revocation-log s3://<bucket>/<prefix>` reads such a
+  sink. The prefix is required, and `revocation_log.s3.lock_days` writes each entry with Object
+  Lock, so that an entry cannot be removed and a rewrite stays recoverable as an earlier version.
+  The credentials file holds `access_key_id` and `secret_access_key`, mode 0600 or 0400, and its
+  content is in no log or error. (#701)
 - The root CA's key can leave the controller. `rpmgr ca offline-root --out <file>` moves it into a
   file that a passphrase protects and removes it from the database; `rpmgr ca sign-intermediate`
   signs the next issuing intermediate on the offline host, and `rpmgr ca import-intermediate`
@@ -44,6 +78,27 @@ Changes to the design documents are not recorded here: see the git history and t
   signature, and without `--csr-out` it, and Settings → PKI, refuse to rotate while the root is
   offline. `rpmgr ca status` shows whether the root is offline and warns until the KEK is rotated,
   and a restore of an older backup takes the key out again. (#694)
+- The root can be rotated without enrolling anything again. `rpmgr ca new-root` makes a new root
+  and a first intermediate under it, has the old root vouch for both with cross-certificates, and
+  moves issuing to the new root; with an offline old root, `--csr-out` writes the two requests that
+  `rpmgr ca sign-intermediate --kind cross-root` and `ca sign-intermediate` sign on the offline
+  host, and `ca import-intermediate` takes both. Agents that are online learn the new root from
+  their snapshots, agents that know only the old root keep verifying, and gateways and the
+  controller accept both roots with no restart. `rpmgr ca status` shows the roots, the agents that
+  do not hold the new root and the date the old one can be dropped; `rpmgr ca drop-root` drops it
+  after the overlap, as the controller does by itself unless an enabled agent still lacks the new
+  root, and an agent drops a root only on a snapshot newer than the one it runs
+  ([Rotate the root](docs/guide/operations/pki.md#rotate-the-root)). (#697)
+- A root that leaked can be replaced. `rpmgr ca new-root --compromised --tokens-out <file>` makes a
+  new root in the same trust domain, ends every key of the old one, revokes every certificate and
+  writes one single-use re-enrollment token per connector and gateway to the file, which only you
+  can read and which never holds a token that is not valid. Every agent has to enroll again with
+  the new pin and its token, gateways first (`rpmgr enroll ... --replace`), and keeps its identity
+  and routes; until then it cannot connect, and `rpmgr ca status` names the ones that have not.
+  A restore refuses a backup from before the replacement, and audit checkpoints signed under the
+  old root count only below the entry that records the replacement, an export made after it
+  verifies with the new pin, and `ca status` and Settings → PKI show the ended keys as compromised
+  ([The root, if it leaked](docs/guide/operations/pki.md#the-root-if-it-leaked)). (#698)
 - Settings → PKI and `rpmgr ca status` alert when the next intermediate waits for the offline root's
   signature, in time before the active one expires, and when the signed one is not valid now. With
   the root offline, the page says so and leaves out the rotation button. (#694)
@@ -55,6 +110,11 @@ Changes to the design documents are not recorded here: see the git history and t
 
 ### Changed
 
+- `rpmgr restore` refuses a backup taken before the root changed: before issuing moved to a new
+  root, or before the old root was dropped. The
+  revocation log records each change as a marker, and the restore says which root and what
+  happened, and changes nothing; restore a later backup
+  ([Backup and restore](docs/guide/operations/backup-and-restore.md#the-revocation-log-sink)). (#698)
 - The keys that authenticate the API's page tokens and the previews of gateway pages are random and
   stored encrypted in the database instead of derived from the KEK, so every controller replica
   reads the same ones. Secrets are stored in a new envelope format (version 2); values of the older
@@ -65,12 +125,24 @@ Changes to the design documents are not recorded here: see the git history and t
 - A webhook endpoint is no longer counted as failing, or disabled after three days, while the key
   service that holds the KEK (Vault or OpenBao Transit) is unreachable: the delivery waits and is
   tried again at the next pass, within the 24 hours in which an event is delivered; one that is
-  still waiting after that is dropped. Storing a secret, rotating a webhook secret and rotating the CA's keys no longer hold the
-  database's write lock while they wait for the key service.
+  still waiting after that is dropped. Storing a secret, rotating a webhook secret and rotating the
+  CA's keys no longer hold the database's write lock while they wait for the key service.
 - A controller that stops no longer logs an `ACME job` warning, `context canceled`. The job read
   the database under the controller's system context, which ends a moment before the job's own, so
   a pass that began in that gap failed as if it were an error. It now reads under the job's
   context, so the stop ends it as a shutdown.
+- An object written with Object Lock, by the audit log's object-storage sink or the revocation
+  log's S3 sink, now carries a SHA-256 checksum, which some S3-compatible stores require for a
+  locked write. (#701)
+
+### Security
+
+- `rpmgr backup` stages its copy of the database in a private temporary directory, no longer in
+  the controller's state directory, and removes only the files it created. Run as root, as the
+  guide shows, an earlier release let the account that owns the state directory make the backup
+  create and remove a file named `controller.db` in another directory. Severity low; affects
+  0.1.0 to 0.4.1. On those releases, run the backup as the service user (`sudo -u rpmgr rpmgr
+  backup …`). (#688)
 
 ## [0.4.1] - 2026-11-23
 

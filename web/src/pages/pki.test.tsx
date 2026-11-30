@@ -61,6 +61,17 @@ function page({ admin = true, failRotate = false, status = {} }: { admin?: boole
 const keysRegion = async () => within(await screen.findByRole("region", { name: "Certificate authority" }));
 
 describe("Pki", () => {
+  it("names a key that was replaced as compromised", async () => {
+    page({ status: { keys: [
+      key(CAKeyKind.CA_KEY_KIND_ROOT, CAKeyState.CA_KEY_STATE_ACTIVE, "CN=rpmgr root 2"),
+      key(CAKeyKind.CA_KEY_KIND_ROOT, CAKeyState.CA_KEY_STATE_COMPROMISED, "CN=rpmgr root"),
+    ] } });
+    const region = await keysRegion();
+    expect(await region.findByText("CN=rpmgr root 2")).toBeTruthy();
+    const rows = region.getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell").map((c) => c.textContent));
+    expect(rows.map((r) => [r[1], r[2]])).toEqual([["Active", "CN=rpmgr root 2"], ["Replaced as compromised", "CN=rpmgr root"]]);
+  });
+
   it("shows the trust domain, the root's pin and every key with its state", async () => {
     page();
     const region = await keysRegion();

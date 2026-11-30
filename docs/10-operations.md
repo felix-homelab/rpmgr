@@ -373,7 +373,7 @@ RestartSec=2s
   `install.json` and `state.json` on every Linux host with systemd, whatever its role. On a host
   whose roles include a controller or an all-in-one the updater backs the database up first and
   updates it on the Instance Admin's request ([D158](14-open-decisions.md#engineering)), on SQLite
-  only until P2-M08 provides a PostgreSQL backup method.
+  only until a later slice of P2-M08 lets the updater use the PostgreSQL backup method.
   - **What is recorded:** `install.json` records the method (`script`, or `setup` for a binary
     that no script installed), the binary's path, the variant and a `roles` list, so that a host
     with a gateway and a connector restarts both; `rpmgr systemd-unit update` prints the units
@@ -560,7 +560,7 @@ listen:
   # internal: ":7384"                     # Phase 2, HA: the replicas' listener; "" = a single controller
   # internal_address: "10.0.0.5:7384"     # HA: how the other replicas dial it; required with internal
 database:
-  driver: sqlite              # sqlite | postgres (Phase 2, D174)
+  driver: sqlite              # sqlite | postgres (a controller, Phase 2, D174)
   dsn: /var/lib/rpmgr/controller.db
   # postgres: dsn: postgres://rpmgr@db.example.com/rpmgr?sslmode=verify-full&sslrootcert=/etc/rpmgr/pg-ca.pem
   # password_file: /etc/rpmgr/db-password       # or password_credential: <name>; never in the DSN
@@ -585,8 +585,9 @@ tracing:                      # every role's boot file takes this section
   sample_ratio: 0.01          # share of new traces sampled; failed spans are exported regardless
 revocation_log:
   sink: ""                    # a directory, usually a share, for a copy off the host; "" = none;
-                              # s3://<bucket>/<prefix> from Phase 2
-  # s3: { endpoint: https://s3.example.com, region: eu-central-1, credentials_file: /etc/rpmgr/s3-credentials }
+                              # or s3://<bucket>/<prefix> with the s3 section below
+  # s3: { endpoint: https://s3.example.com, region: eu-central-1, credentials_file: /etc/rpmgr/s3-credentials,
+  #       lock_days: 365 }   # lock_days: 0 = no Object Lock, or 30 to 3650
 ```
 
 ```yaml
@@ -671,8 +672,8 @@ Rules for every boot file:
   `host:port`; `hostnames` are lower-case DNS names (internationalised ones in their `xn--` form)
   and need an address ([03](03-connections.md#reaching-a-private-controller)).
 - URLs are `https://<host>[:<port>]` without user, path, query or fragment; listen addresses are
-  `[host]:port`; paths are absolute. `database.driver: postgres` is refused before Phase 2 (slice
-  8.6); from then on these rules hold as well, and `kek.source: kms` has them from slice 8.9:
+  `[host]:port`; paths are absolute. `database.driver: postgres` and `kek.source: kms` have these
+  rules as well:
   - **PostgreSQL.** The `dsn` is a PostgreSQL URL or key-value string **without a password**: one
     that has one, or a `PGPASSWORD` in the environment or a `.pgpass` file that would supply one,
     stops the process. At most one of `password_file` and `password_credential` is set. The file
@@ -680,8 +681,22 @@ Rules for every boot file:
     [03](03-connections.md#timeouts-keepalive-and-backoff), with one non-empty line; the
     credential is the systemd credential of that name in `$CREDENTIALS_DIRECTORY`. A host that is
     neither loopback nor a Unix socket needs `sslmode=verify-full`. The reasons are in
-    [06](06-data-model.md#connecting-to-postgresql-phase-2). All-in-one accepts PostgreSQL as well,
-    and never `listen.internal`.
+    [06](06-data-model.md#connecting-to-postgresql-phase-2). A PostgreSQL database has no file to
+    name a state directory, so a controller on it keeps its files outside the database
+    ([Filesystem layout](#filesystem-layout)) in `/var/lib/rpmgr`, the service's
+    `StateDirectory`. The controller takes the controller lock exclusively, so a second controller
+    on the database is refused until replicas exist ([High availability](#high-availability));
+    it then waits the stop bound of [03](03-connections.md#timeouts-keepalive-and-backoff) and a
+    margin before its first write, gives up on a server that does not answer within the time
+    listed there, and stops without draining when the lock is lost. The node ID and the revocation
+    log in that directory belong to the host: the controller and the local commands that use them
+    refuse a host that lacks them, the database names the host that runs the controller (a host that
+    `adopt-state --old-host-lost` replaced is refused), and `rpmgr controller adopt-state` makes
+    them on purpose
+    ([06](06-data-model.md#connecting-to-postgresql-phase-2)). All-in-one does not accept PostgreSQL yet, and never
+    `listen.internal`; `rpmgr migrate` and `rpmgr kek rotate` refuse a PostgreSQL controller until
+    their slices of P2-M08 and P2-M09 land (the controller itself migrates when it starts);
+    `rpmgr backup` and `rpmgr restore` work on it ([Backup and restore](#backup-and-restore)).
   - **Transit.** `kek.kms` takes `address` (an `https://` URL), `mount` (default `transit`), `key`,
     an optional `ca_file` of PEM certificates, and exactly one of `token_file` and `approle`
     (`role_id_file`, `secret_id_file`, optional `mount`, default `approle`). Every file is regular
@@ -694,9 +709,14 @@ Rules for every boot file:
     `listen.internal_address` (`host:port`, a name or an address the other replicas can dial) and
     `revocation_log.sink` are required, `database.driver` must be `postgres`, and the controller
     runs as a replica ([High availability](#high-availability)).
-  - **The sink.** `revocation_log.sink` is a directory or `s3://<bucket>/<prefix>`; `s3` goes with
-    the second form only, with `endpoint` (an `https://` URL), `region` and `credentials_file`
-    (a regular file of mode 0600 or 0400 with two lines: the access key ID and the secret key).
+  - **The sink.** `revocation_log.sink` is a directory or `s3://<bucket>/<prefix>`, the prefix
+    required and one that nothing else writes to; `s3` goes with the second form only, with
+    `endpoint` (an `https://` URL, `http://` for a loopback address), `region`, `credentials_file`
+    and optionally `lock_days` (0, or 30 to 3650)
+    (a regular file of mode 0600 or 0400, YAML with the keys `access_key_id` and `secret_access_key`
+    and nothing else, as for the external audit sink). At start the controller probes the store for
+    conditional create and refuses to start on one without it
+    ([04](04-security.md#revocation-log)).
 
 Port pools, routes, gateway groups and everything else an agent runs come from snapshots, not from
 the boot file.
@@ -822,10 +842,15 @@ service that still runs the previous binary, with the command that restarts it.
   in the backup stay envelope-encrypted, and the copier never opens them.
   - **The archive:** one tar file, mode 0600, with `controller.db`, `revocations.log`,
     `audit-checkpoints.log` (both without a line still being written) and `backup.json` (format,
-    version, time, trust domain, `db_epoch` and, from Phase 2, `source_dialect`). `controller.db`
-    is a SQLite database also when the source is PostgreSQL, at the schema version of the source.
+    version, time, trust domain, `db_epoch` and, from Phase 2, `source_dialect`, `sqlite` or
+    `postgres`). `controller.db` is a SQLite database also when the source is PostgreSQL, at the
+    schema version of the source.
     With replicas, `revocations.log` is the log of the host the command runs on, and
-    `audit-checkpoints.log` is written from the table ([04](04-security.md#audit-log)).
+    `audit-checkpoints.log` is written from the table ([04](04-security.md#audit-log)). A
+    PostgreSQL controller keeps both logs in `/var/lib/rpmgr`, which the command reads them
+    from, and refuses a host whose state directory lacks the node ID or the revocation log: only the
+    controller host backs up its host files ([`adopt-state`](16-cli.md) makes them on a new host).
+    A database that `rpmgr migrate-db` retired is refused.
   - **Other PostgreSQL backups** (a dump, a physical backup) are the operator's own and keep their
     place next to this one, but a database restored from one skips the restore's steps below: the
     new `db_epoch`, the invalidations and the revocations applied again. `rpmgr restore` takes
@@ -856,15 +881,25 @@ service that still runs the previous binary, with the command that restarts it.
   random UUIDv7, as at init, so restoring the same backup twice never reuses an epoch. Agents accept
   the restored, lower revisions only together with the new epoch
   ([03](03-connections.md#revisions-and-ordering)). The boot file decides the dialect of the
-  result: a SQLite file, or, on PostgreSQL, an **empty** database that was made for it, which the
-  copier fills and the restore's steps change in **one transaction**; the restore never drops or
-  empties a database, and the old one stays the operator's to retire. **The controller lock is per
-  database**, so a restore into a new database would not stop replicas still running on the old
-  one: `--replaces <boot file>` names the old database, and the restore refuses while its
-  controller lock is held or `controller_nodes` there has a live row; without it the restore
-  cannot tell, so **stop every replica yourself first**. Before it commits, the restore compares
-  the KEK identifiers in the archive's `secrets_meta` with the boot file's `kek` section and
-  refuses when that KEK cannot open them, naming both.
+  result: a SQLite file, or, on PostgreSQL, an **empty** database that was made for it. The restore
+  does its steps (migrations, the new `db_epoch`, the invalidations and the revocations applied
+  again) on a staged SQLite copy of the archive's database, then the copier fills the empty
+  database with it in **one transaction**; the restore never drops or empties a database, and the
+  old one stays the operator's to retire. An archive from either dialect restores into either.
+  **The controller lock is per database**, so a restore into a new database would not stop replicas
+  still running on the old one: `--replaces <boot file>` names the old database, and the restore
+  refuses while its controller lock is held, or [T] `controller_nodes` there has a live row (slice
+  9.2); it warns when `migrate-db` retired that database. Without it the restore cannot tell, so
+  **stop every replica yourself first**. On PostgreSQL the restore takes the controller lock
+  exclusively as `adopt-state` does, ends the sessions of an earlier controller, waits the settle
+  time a starting controller waits ([03](03-connections.md#timeouts-keepalive-and-backoff)) and
+  claims the fence epoch before it writes. It then makes **this host** the controller host: the
+  database names this host's node ID (`instance.active_node`), which the restore creates in the
+  state directory if the host has none, beside the restored `revocations.log`. The controller starts
+  here afterwards, and the host of the backup, if it comes back, is refused until `adopt-state` is
+  run there on purpose ([06](06-data-model.md#connecting-to-postgresql-phase-2)). [T] Before it commits, the restore compares the KEK
+  identifiers in the archive's `secrets_meta` with the boot file's `kek` section and refuses when
+  that KEK cannot open them, naming both.
 - **Relying parties never shrink their deny-list across epochs**: agents merge deny-list updates by
   union and drop an entry only after its own expiry, never because of a version number or a new
   `db_epoch`, so certificates revoked after the backup stay denied on every gateway, connector and
@@ -883,8 +918,23 @@ service that still runs the previous binary, with the command that restarts it.
     conditional create (`If-None-Match: *`) of the object named `<seq>`, or a filesystem path (for
     example a file share), where it is allocated by an exclusive create of the file `<seq>`. Either
     way the allocation is the write, so the sink has no gaps. Entries form a **hash chain**. Phase 1
-    offers the filesystem sink; the S3-compatible sink comes with HA in Phase 2
+    offered the filesystem sink; the S3-compatible sink came with HA in Phase 2
     ([D58](14-open-decisions.md#project-and-process)).
+  - **The S3-compatible sink** is the boot setting `revocation_log.sink: s3://<bucket>/<prefix>`
+    with the section `revocation_log.s3` ([Boot files](#boot-files)). Nothing is mounted, so the
+    unit adds no writable path. Create a bucket for it and an access key that may put, get and list
+    under the prefix and may not delete or overwrite; as a PUT permission includes overwrite, set
+    `lock_days` and enable Object Lock on the bucket: a locked entry cannot be removed, and a
+    rewrite stays recoverable as an earlier version; a running replica detects it as a break, and a
+    restore reads current versions ([04](04-security.md#revocation-log)). The store must support a
+    conditional create (`If-None-Match: *`): the controller creates the object
+    `_probe/conditional-create` twice at start and refuses to start when the second create
+    succeeds, or the store does not know the header, so a store of that kind is never written to.
+    The probe object stays in the bucket.
+    When the store does not answer (503, a timeout, a refused credential) revocations are enforced
+    as before, the entries wait in the local log, and the alert "revocation log not yet off-host"
+    fires after 5 min; shipping goes on at the next tick. Verification, the break handling and the
+    metrics are those of the filesystem sink, below.
   - **The filesystem sink** is the boot setting `revocation_log.sink`, a directory, which the unit
     of `rpmgr systemd-unit` makes writable ([Hardened systemd units](#hardened-systemd-units)).
     - **Publishing:** each entry is written to a temporary file, synced, then hard-linked to its
@@ -921,9 +971,10 @@ service that still runs the previous binary, with the command that restarts it.
 - **Restore side effects**, applied automatically:
   - the restore merges the sink with every reachable replica's local log, checks the sink's hash
     chain, then re-applies every entry newer than the backup, with its original time and reason;
-    without `--revocation-log` it reads the local `revocations.log` of the host it runs on. The
-    re-applied entries are appended to the restored local log, so a later restore finds them
-    without the sink.
+    without `--revocation-log` it reads the local `revocations.log` of the host it runs on, except
+    into PostgreSQL, where the option is required: the host's own log says nothing of what other
+    controllers on that database revoked. The re-applied entries are appended to the restored local
+    log, so a later restore finds them without the sink.
   - **Re-applying:** a revoked certificate the backup does not hold, because it was issued after
     the backup, stays on the deny-list until it expires; so does a revoked identity of an org created
     after the backup. A role downgrade never raises a role. A password changed after the backup is
@@ -932,6 +983,14 @@ service that still runs the previous binary, with the command that restarts it.
   - all sessions and every **enrollment token** from the backup that can still be used are
     invalidated (a token consumed after the backup would otherwise become usable again). [R] So are
     unused password-reset links and open invitations, which are one-time credentials too.
+  - **a backup from before a root change** is refused: one from before the switch would make the
+    old root issue again, one from before the drop would put it back in the bundle that agents have
+    dropped it from, and one from before a compromise replacement would bring the compromised root
+    back. The revocation log's markers `root_switched`, `root_dropped` and `root_compromised` tell
+    ([04](04-security.md#revocation-log)); the restore names the root and changes nothing. Restore a
+    later backup, and take one at once after a rotation. A restore also puts back the keys a drop
+    wiped, and every backup taken before the drop still holds them: destroy those backups once the
+    drop is done.
   - agents enrolled after the backup are unknown and must re-enroll. An agent that renewed its
     certificate after the backup keeps its control session, but `Renew` and `Reauth` refuse a
     certificate the restored database does not record
@@ -949,9 +1008,8 @@ service that still runs the previous binary, with the command that restarts it.
   a replica that may have a backlog [D181](14-open-decisions.md#engineering): the restore needs a
   log of it among the `--revocation-log` it was given, reaching what the sink holds of it, or fails
   closed. The backlog columns are up to one heartbeat old, so a node whose row lacks `stopped_clean`
-  counts the same way. A restore also **refuses** an archive in which an active CA key is named by
-  an issuer revocation ([04](04-security.md#root-compromise)), and restores a root's `root_offline`
-  marker by setting its `key_enc` to null. Without a sink, a single node's whole log is not off the
+  counts the same way. A restore also **refuses** an archive older than a marker of a root change
+  (above), and restores a root's `root_offline` marker by setting its `key_enc` to null. Without a sink, a single node's whole log is not off the
   host, so a restore without that log fails closed too; so does a log entry of a kind the restoring
   version does not know. The entries of every reachable log are merged and re-applied all the same.
   Then all API tokens and service accounts are suspended, all sessions invalidated, every user must
@@ -977,9 +1035,16 @@ service that still runs the previous binary, with the command that restarts it.
   (on PostgreSQL its exclusive advisory lock, which a replica's shared one also blocks) and refuses
   while a controller holds it. It prepares the restored database and logs next to the
   live ones (`*.restoring`) and renames them into place only when every step succeeded, so a failed
-  restore changes nothing; on PostgreSQL the single transaction is what leaves the empty database
-  empty after a failure. The replaced database and logs stay in the state directory with the
-  suffix `.before-restore-<time>`; delete them once the restored controller runs.
+  restore changes nothing. On PostgreSQL the live logs are moved aside first and put back when the
+  copy fails, and the single transaction leaves the database without a row; the one thing a failure
+  can leave behind is the migration of an empty target, which holds no row. Once that transaction
+  has committed, a failure to put the logs in place keeps every file and the error names them, with
+  the epoch the database holds, for the operator to move into place by hand: a second restore into
+  that database is refused, because it is no longer empty. The replaced logs, and a SQLite
+  database, stay in the state directory with the suffix `.before-restore-<time>`, which has a
+  number added when a file of that name exists; delete them once the restored controller runs. An
+  archive of a database that `migrate-db` retired is refused, because the restored database would
+  refuse to start.
 - [R] Back up daily and before every controller upgrade; test a restore at least quarterly.
 
 ## High availability
@@ -1469,19 +1534,46 @@ Each runbook: **symptoms → steps → done when**.
 
 ### Rotate the root
 
-- **Steps** ([04](04-security.md#root-rotation)): `rpmgr ca new-root` (with an offline root,
-  `--csr-out`, then sign the cross-certificate offline with `rpmgr ca sign-intermediate --kind
-  cross-root` (the flag comes with `ca new-root`, slice 8.14), the new intermediate's key with the
-  same command, and import both with `rpmgr ca import-intermediate`). Issuing moves to the new root
-  at once and every chain carries both intermediates, so agents that know only the old root keep
-  verifying. Watch Settings → PKI and `rpmgr ca status` until no agent is a straggler; leave the old
-  root in the bundle for the overlap (the longest leaf lifetime plus the Reauth grace period).
-  `rpmgr ca drop-root` before then is refused with the date it is allowed. If the alert "root
-  rotation stalled" fires, an enabled agent cannot or did not take the new root, most often because
-  it has no `trust.roots`: update, re-enroll or decommission it, or `rpmgr ca drop-root
-  --strand-stragglers` to drop the old root and leave it to re-enroll. After the drop, agents that
-  never saw the new root have to re-enroll.
-- **Done when**: the bundle is the new root alone and every agent reports its digest.
+- **Steps** ([04](04-security.md#root-rotation)):
+  1. Run `rpmgr ca new-root` on the controller host. With the old root online it makes the new root
+     and its intermediate, signs the cross-certificate and the intermediate's certificate and
+     moves issuing at once; it prints the new pin, which is for after the drop: until then install
+     commands and `rpmgr ca status` keep the old pin, so that agents enrolled meanwhile hold both
+     roots.
+  2. With the old root **offline** it needs `--csr-out <file>` and stops after it wrote the two
+     requests, `<file>` and `<file>.intermediate`. On the offline host run `rpmgr ca
+     sign-intermediate --kind cross-root --csr <file>` and `rpmgr ca sign-intermediate --csr
+     <file>.intermediate`, each with the key hash `new-root` printed, bring both certificates
+     back and run `rpmgr ca import-intermediate --in <certificate>` for each. The rotation job moves
+     issuing within the hour; `rpmgr ca status` says what still waits. The old root's key is never
+     in the database for this. The intermediate cannot be rotated while a rotation waits, so one
+     that stalls must not run into the expiry of the active intermediate: `ca status` and the job
+     warn once it expires within 30 days, and `rpmgr ca new-root --abort` gives up a rotation that
+     has not moved issuing, by removing the new root and its intermediate.
+  3. Every chain from then carries both intermediates, so agents that know only the old root keep
+     verifying, and the trust bundle holds both roots, so connected agents learn the new one. The
+     gateways and the controller trust the new root at once, **with no restart**. Do not rotate
+     the intermediate until the old root is dropped; the command is refused.
+  4. Watch `rpmgr ca status` until no enabled agent is a straggler; leave the old root in the
+     bundle for the overlap (the longest leaf lifetime plus the Reauth grace period, which the
+     status shows as a date). The rotation job drops it after that, or run `rpmgr ca drop-root`.
+     Before the date it is refused with the date; `--force` before it is accepted only while no
+     enabled agent seen within the overlap lacks the new root, an agent that was offline across the
+     switch included. Disabled agents that lack it are named in the status and in the drop.
+  5. If the alert "root rotation stalled" fires (the job logs it at each run, `rpmgr ca status`
+     names the agents), an enabled agent that was seen cannot or did not take the new root, most
+     often because it has no `trust.roots`: update, re-enroll or decommission it, or `rpmgr ca
+     drop-root --strand-stragglers` to drop the old root and leave it to re-enroll (it asks
+     first; `--yes` skips the question). After the
+     drop, agents that never saw the new root have to re-enroll.
+  6. If the old root was offline, the **new root is online** (sealed under the KEK) from the
+     rotation on: `rpmgr ca status` warns "issuing root online". Once issuing has moved, take it
+     offline as in "Take the root offline": run `rpmgr ca offline-root --out <file>`, then rotate
+     the KEK. The new root then needs the offline host for the next rotation, as the old one did.
+- **Done when**: the bundle is the new root alone, no enabled agent that was seen lacks it (the
+  status lists none; a disabled one that lacks it has to re-enroll), and, when the old root was
+  offline, `rpmgr ca status` shows the new root as offline and no longer warns "issuing root
+  online".
 
 ### Root compromise
 
@@ -1492,19 +1584,38 @@ Each runbook: **symptoms → steps → done when**.
   1. Stop the gateways and connectors that you can reach, to end the exposure now rather than
      when their certificates expire ([04](04-security.md#root-compromise)). Public traffic stops
      with the gateways; that is the cost.
-  2. Stop every controller, then run `rpmgr ca new-root --compromised --tokens-out <file>` on the
-     controller host. It makes a new root in the **same trust domain**, new intermediate and
-     signing keys, marks every older CA key compromised and every certificate revoked, and writes
-     one re-enrollment token per connector and gateway to the file (mode 0600, never overwriting).
-     It prints the new `--ca-pin`.
-  3. Start the controller. It trusts the new root alone.
-  4. Re-enroll **every** agent with `rpmgr enroll --controller <url> --ca-pin <new pin>
-     --token-file <its token> --replace`, gateways first. An agent given the old pin finds no
-     matching root and stops. Identities and routes are kept.
+  2. Stop the controller (these `ca` commands work on a SQLite controller only in this phase), then
+     run `rpmgr ca new-root --compromised --tokens-out <file>` on the controller host; it asks for a
+     confirmation (`--yes` skips it) and refuses while a controller runs. It makes a new root in the **same trust domain**, new intermediate and signing keys,
+     marks every older CA key compromised (wiping its key) and every certificate revoked,
+     invalidates the unused enrollment tokens, and writes one re-enrollment token per connector and
+     gateway to the file (mode 0600, never overwriting; `--token-ttl` sets how long they last).
+     All-in-one's own gateway and connector, and ephemeral connectors, get none: an ephemeral
+     connector needs a new enrollment token. It prints the new
+     `--ca-pin` and never a token. If it fails, nothing changed and the file is gone: run it again
+     (an interrupted run may have left the file, which a new run refuses to overwrite: remove it).
+  3. Start the controller. It trusts the new root alone. `rpmgr ca status` warns, with the IDs,
+     until every connector and gateway holds a certificate that is neither revoked nor expired.
+  4. Re-enroll **every** agent, gateways first, with its own line of the file: the line is
+     `role`, org, ID, name and token, separated by tabs, and `--token-file` takes the token alone,
+     so write each agent's token to a file of mode 0600 on its host, for example with
+     `awk -F'\t' '$3 == "<id>" { printf "%s", $5 }' <file> > <its token file>`, then run
+     `rpmgr enroll --controller <url> --ca-pin <new pin> --token-file <its token file> --replace`
+     there. An agent given the old pin finds no matching root and stops, and its token stays
+     unused. A token works once; the agent keeps its identity and routes. Delete the tokens file,
+     and the token files, when every agent has enrolled.
   5. Investigate how the KEK and database were exposed, and rotate the KEK.
-  Backups from before the command trust the old root: a restore of one **refuses**, because the
-  issuer revocation names a key that is active in it; use a later backup, or restore it and run the
-  command again before anything connects ([04](04-security.md#root-compromise)).
+  Backups from before the command trust the old root: a restore of one **refuses** and changes
+  nothing, because the revocation log's `root_compromised` marker names a root that is active in
+  it; use a backup taken after the command ([04](04-security.md#root-compromise)). Take one at once.
+  The refusal reads this host's own `revocations.log` whatever `--revocation-log` names. If that
+  log exists but cannot be read or verified, the restore reads the markers of the part that
+  verifies and **stops** when none of them refuses, with nothing replaced: repair the log, or move
+  it aside on purpose, which is your explicit choice to restore without knowing of the root changes
+  since the backup. A restore on another host that has none of the log cannot know: **destroy the backups from before the
+  command**, as for a drop. Audit checkpoints signed before the command count only below the entry
+  that records it; an export made after it verifies with the new pin alone
+  ([04](04-security.md#root-compromise)).
 - **Done when**: no agent presents a certificate from the old root, and every agent has re-enrolled
   (`rpmgr ca status` lists none).
 
@@ -1537,7 +1648,7 @@ Each runbook: **symptoms → steps → done when**.
 
 ### Restore from backup
 
-- **Steps**: stop all controllers; `rpmgr restore --in <file> --revocation-log <sink-url or file>
+- **Steps**: stop all controllers; `rpmgr restore --in <file> --revocation-log <sink or file>
   [--revocation-log <replica-local-log> …]` (new random `db_epoch`); the restore merges the sink with
   every reachable replica's local log. Without a sink (single node), pass the old host's local
   `revocations.log`; without it, the restore fails closed. Provide the KEK that matches the backup;

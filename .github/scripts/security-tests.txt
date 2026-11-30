@@ -30,7 +30,7 @@ TestOTA_UpdaterHonoursPolicy	done	2.3	#604	internal/update; under systemd in 2.1
 TestRestore_RevocationsReapplied	done	11.6	#160
 TestRestore_IncompleteLogFailsClosed	done	11.6	#160	HA clause (node backlog reports, a node the backup does not know) in 9.5 (#705)
 TestRestore_OrgOwnerCannotEndInstanceReview	done	11.6	#160
-TestRevocation_EnforcedWhileSinkDown	done	11.5	#159	S3 clause in 9.1 (#701); the alert reaches the UI through GetInstanceSettings (web/src/pages/settings.test.tsx)
+TestRevocation_EnforcedWhileSinkDown	done	11.5	#159	S3 clause done in 9.1 (#701); the alert reaches the UI through GetInstanceSettings (web/src/pages/settings.test.tsx)
 TestDenyList_PersistedAcrossGatewayRestart	done	3.13	#68	in-process clause (internal/agent; the digest resend: TestDenyList_HelloDigest) and process-level clause (test/e2e) done
 TestEnrollReplace_TokenBoundToConnector	done	8.2	#116
 TestBasicAuth_HashOncePerTTL	done	5.11	#97
@@ -70,7 +70,7 @@ TestACME_DNS01OnlyManagedZones	done	7.1	#680	internal/acme, internal/dns/dnsadap
 TestPolicy_MetadataAlwaysDenied	done	4.6	#76
 TestOTA_ChannelAndVariantEnforced	done	2.2	#603	OTA
 TestPolicy_AutoUpdateAndChannelDefaults	done	4.6	#76	installer clause in 11.4 (test/installsh: the policy file with explicit auto_update and update_channel); root-updater clause done in 2.3 (#604, internal/update)
-TestRevocationLog_SingleNodeWithoutSink	done	11.5	#159	PostgreSQL clause in 8.6 (#689); second-replica clause through the single-controller lock of 2.4, and with replicas in 9.5 (#705); the API reports the missing sink, which the settings page shows as the warning (web/src/pages/settings.test.tsx)
+TestRevocationLog_SingleNodeWithoutSink	done	11.5	#159	PostgreSQL clause done in 8.6 (#689, the postgresql subtest); second-replica clause through the single-controller lock of 2.4, and with replicas in 9.5 (#705); the API reports the missing sink, which the settings page shows as the warning (web/src/pages/settings.test.tsx)
 TestGatewayGroup_MaxFourGateways	done	3.4	#59
 TestDomain_TrustedOnlyByInstanceAdmin	done	8.4	#118
 TestDomainProof_EgressGuard	done	-	#815	fix of issue #815
@@ -134,10 +134,10 @@ TestKMS_CredentialsNeverLoggedInAuditAndStatus	done	8.9	#692	fake Transit; kek s
 TestCA_OfflineRootNeverStored	done	8.10	#693	offline root (P2-M08, D179)
 TestCA_OfflineRootCeremony	done	8.11	#694	offline root (P2-M08, D179)
 TestCA_ImportedIntermediateMustChainAndConstrain	done	8.10	#693	offline root (P2-M08, D179)
-TestCA_RotationChainsVerifyWithOldRootOnly	pending	8.14	#697	root rotation (P2-M08, D180)
+TestCA_RotationChainsVerifyWithOldRootOnly	done	8.14	#697	root rotation (P2-M08, D180); internal/pki/castore, the old-only and new-only agents through Y and I2 and the drop; the agent clauses are TestAgent_DropsRootOnNewerBundle and TestAgent_ReplayedBundleNeitherDropsNorAdds
 TestAgent_SnapshotRootNeedsCrossSign	done	8.13	#696	root rotation (P2-M08, D180)
-TestCA_CompromisedRootRefusedEverywhere	pending	8.15	#698	root compromise (P2-M08, D179)
-TestRevlogS3_NoOverwriteNoGap	pending	9.1	#701	S3 revocation-log sink (P2-M09, VB-24)
+TestCA_CompromisedRootRefusedEverywhere	done	8.15	#698	root compromise (P2-M08, D179); internal/itest, the control-session, Reauth, enrollment, gateway, connector and controller-peer clauses; the restore clause is TestReplaceCompromisedRoot_RestoreRefusesOlderArchives (internal/controller) and the audit clause TestVerifyChain_CompromisedRootCheckpoints (internal/audit)
+TestRevlogS3_NoOverwriteNoGap	done	9.1	#701	S3 revocation-log sink (P2-M09, VB-24); against SILO under objstoreit (check-objstore.sh)
 TestHA_LostLeaseCommitsNothing	pending	9.2	#702	replicas (P2-M09, D177)
 TestHA_RevocationOnOtherReplicaEnforced	pending	9.3	#703	replicas (P2-M09, D112)
 TestHA_PeerRequiresControllerIdentity	pending	9.4	#704	replicas (P2-M09)

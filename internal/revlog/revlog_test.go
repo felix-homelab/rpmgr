@@ -4,6 +4,7 @@ package revlog_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -192,5 +193,82 @@ func TestOpen_Errors(t *testing.T) {
 	}
 	if _, err := revlog.Read(filepath.Join(t.TempDir(), "none")); err == nil {
 		t.Fatal("read a missing log")
+	}
+}
+
+// The markers of a root change are valid kinds and survive the hash chain; an unknown kind and an entry with no
+// subject are refused.
+func TestRootMarkerKinds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "revocations.log")
+	l, err := revlog.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []revlog.Kind{revlog.RootSwitched, revlog.RootDropped, revlog.RootCompromised} {
+		if !k.Valid() {
+			t.Errorf("%s is not a valid kind", k)
+		}
+		if _, err := l.Append(revlog.Entry{Kind: k, Subject: strings.Repeat("ab", 32), Detail: "new", Actor: "local-cli"}); err != nil {
+			t.Errorf("append %s: %v", k, err)
+		}
+		if _, err := l.Append(revlog.Entry{Kind: k}); err == nil {
+			t.Errorf("a %s marker with no subject was accepted", k)
+		}
+	}
+	if revlog.Kind("root_replaced").Valid() {
+		t.Error("an unknown kind is valid")
+	}
+	if got, err := revlog.Read(path); err != nil || len(got) != 3 {
+		t.Fatalf("read %d entries, %v", len(got), err)
+	}
+}
+
+// ReadPrefix returns the entries that verify before a broken line, with the error, whatever breaks it: a line that
+// is not JSON, an altered entry, a line that does not follow its predecessor; Read returns none then.
+func TestReadPrefix(t *testing.T) {
+	for name, break_ := range map[string]func(lines []string) []string{
+		"not JSON": func(l []string) []string { return append(l, "garbage") },
+		"altered": func(l []string) []string {
+			l[1] = strings.Replace(l[1], `"detail":"new"`, `"detail":"old"`, 1)
+			return l
+		},
+		"prev": func(l []string) []string {
+			var first struct{ Hash string }
+			_ = json.Unmarshal([]byte(l[0]), &first)
+			l[1] = strings.Replace(l[1], first.Hash, strings.Repeat("0", 64), 1)
+			return l
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "revocations.log")
+			l, err := revlog.Open(path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, err := l.Append(revlog.Entry{Kind: revlog.RootDropped, Subject: strings.Repeat("ab", 32), Detail: "new"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := break_(strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"))
+			if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if name != "not JSON" {
+				want = 1
+			}
+			got, err := revlog.ReadPrefix(path)
+			if !errors.Is(err, revlog.ErrBroken) || len(got) != want {
+				t.Fatalf("ReadPrefix: %d entries, %v; want %d", len(got), err, want)
+			}
+			if all, err := revlog.Read(path); err == nil || all != nil {
+				t.Fatalf("Read of a broken log: %v, %v", all, err)
+			}
+		})
 	}
 }

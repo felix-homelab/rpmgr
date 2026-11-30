@@ -116,31 +116,44 @@ func (r *Runner) verifyChain(ctx context.Context, c *objstore.Client, s *ent.Aud
 		if err != nil {
 			return err
 		}
-		local, err = audit.CheckpointsAfter(ctx, tx, org, 0, 1<<20)
+		if local, err = audit.CheckpointsAfter(ctx, tx, org, 0, 1<<20); err != nil {
+			return err
+		}
+		// A checkpoint under a root replaced as compromised counts only below the replacement's entry.
+		trust, err = trust.WithCompromises(ctx, tx)
 		return err
 	}); err != nil {
 		return out, err
 	}
 	out.Gap = gapOf(cpSeqs, entrySeqs, local, cur, s.Entries)
 
-	var held []audit.Checkpoint
+	// The sink's objects are read first: a checkpoint under a root replaced as compromised must also lie below every
+	// checkpoint of this set that another root vouches for, which the replacement signs at the entry that records
+	// it, so that what a writer of the database can forge (entries, the cutoff row) cannot raise the bound.
+	var raw []audit.Checkpoint
+	var readProblem string
 	for _, seq := range cpSeqs {
 		cp, problem, err := readCheckpoint(ctx, c, chain, org, seq)
 		if err != nil {
 			return out, err
 		}
-		if problem == "" {
-			if err := trust.VerifySignature(cp); err != nil {
-				problem = fmt.Sprintf("the checkpoint at seq %d has no valid signature: %v", seq, err)
-			}
-		}
 		if problem != "" {
-			if out.Problem == "" {
-				out.Problem = problem
-			}
+			readProblem = problem
+			break
+		}
+		raw = append(raw, cp)
+	}
+	trust = trust.WithAnchors(raw)
+	var held []audit.Checkpoint
+	for _, cp := range raw {
+		if err := trust.VerifySignature(cp); err != nil {
+			out.Problem = fmt.Sprintf("the checkpoint at seq %d has no valid signature: %v", cp.Seq, err)
 			break
 		}
 		held = append(held, cp)
+	}
+	if out.Problem == "" {
+		out.Problem = readProblem
 	}
 	_, err = audit.CheckHeld(ctx, r.o.DB, org, held)
 	var broken *audit.ChainError

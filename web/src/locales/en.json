@@ -1694,7 +1694,9 @@
       "unspecified": "Unknown",
       "next": "Next",
       "active": "Active",
-      "retired": "Retired"
+      "retired": "Retired",
+      "overlap": "Old root, still trusted",
+      "compromised": "Replaced as compromised"
     },
     "validity": "{{from}} to {{to}}",
     "rotate": "Rotate the intermediate now…",

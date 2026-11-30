@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -74,36 +75,60 @@ func Pending(head Head, last *Checkpoint) bool { return last == nil || head.Seq 
 // WriteCheckpoints signs and stores in tx a checkpoint of every chain for which due holds, given
 // its head and its last checkpoint, nil for none, and returns them with the signer's certificate.
 func WriteCheckpoints(ctx context.Context, tx *ent.Tx, signer pki.KeyPair, now time.Time, due func(head Head, last *Checkpoint) bool) ([]Checkpoint, error) {
+	out, _, err := writeCheckpoints(ctx, tx, signer, now, due, false)
+	return out, err
+}
+
+// WriteVerifiedCheckpoints is WriteCheckpoints that signs the head of a chain only if the entries after its
+// last checkpoint (from its genesis, for a chain with none) hash and link as the chain says, so that a checkpoint
+// is never a blessing of entries that were altered. A chain that fails is left alone and returned, by chain name,
+// with why.
+func WriteVerifiedCheckpoints(ctx context.Context, tx *ent.Tx, signer pki.KeyPair, now time.Time, due func(head Head, last *Checkpoint) bool) ([]Checkpoint, map[string]string, error) {
+	return writeCheckpoints(ctx, tx, signer, now, due, true)
+}
+
+func writeCheckpoints(ctx context.Context, tx *ent.Tx, signer pki.KeyPair, now time.Time, due func(head Head, last *Checkpoint) bool, verified bool) ([]Checkpoint, map[string]string, error) {
+	broken := map[string]string{}
 	rows, err := tx.QueryContext(ctx, "SELECT chain, seq, hash FROM audit_heads WHERE seq > 0 ORDER BY chain")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var heads []Head
 	for rows.Next() {
 		var h Head
 		if err := rows.Scan(&h.Chain, &h.Seq, &h.Hash); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		heads = append(heads, h)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []Checkpoint
 	for _, h := range heads {
 		last, err := lastCheckpoint(ctx, tx, orgOf(h.Chain))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !due(h, last) {
 			continue
+		}
+		if verified {
+			from := Head{Chain: h.Chain}
+			if last != nil {
+				from = Head{Chain: h.Chain, Seq: last.Seq, Hash: last.HeadHash}
+			}
+			if _, verr := verify(ctx, tx, orgOf(h.Chain), from, nil); verr != nil {
+				broken[h.Chain] = verr.Error()
+				continue
+			}
 		}
 		c := Checkpoint{ID: ids.New("acp"), OrgID: orgOf(h.Chain), Seq: h.Seq, HeadHash: h.Hash, Time: now.UTC().Truncate(time.Microsecond),
 			KeyID: pki.KeyID(signer.Cert), Certificate: signer.Cert.Raw}
 		digest := sha256.Sum256(c.signed())
 		if c.Signature, err = ecdsa.SignASN1(rand.Reader, signer.Key, digest[:]); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var org any
 		if c.OrgID != "" {
@@ -111,12 +136,15 @@ func WriteCheckpoints(ctx context.Context, tx *ent.Tx, signer pki.KeyPair, now t
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_checkpoints (id, org_id, seq, head_hash, ts, key_id, signature)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)`, c.ID, org, c.Seq, c.HeadHash, c.Time, c.KeyID, c.Signature); err != nil {
-			return nil, fmt.Errorf("audit: checkpoint of %s: %w", h.Chain, err)
+			return nil, nil, fmt.Errorf("audit: checkpoint of %s: %w", h.Chain, err)
 		}
 		out = append(out, c)
 	}
-	return out, nil
+	return out, broken, nil
 }
+
+// OrgOf returns the org of a chain: empty for the instance chain.
+func OrgOf(chain string) string { return orgOf(chain) }
 
 func orgOf(chain string) string {
 	if chain == InstanceChain {
@@ -157,17 +185,47 @@ func checkpoints(ctx context.Context, tx *ent.Tx, orgID, tail string) ([]Checkpo
 }
 
 // Trust verifies checkpoint signatures: the root, and every intermediate and audit-checkpoint
-// certificate the CA has had (castore.SignerCertificates).
+// certificate the CA has had (castore.SignerCertificates). Roots are every root the CA has had: a
+// checkpoint signed under an old root of a rotation verifies against it after the switch and the
+// drop. Root is the one root of a trust that has no rotation; Roots, when set, replaces it.
 type Trust struct {
 	Root          *x509.Certificate
+	Roots         []*x509.Certificate
 	Intermediates []*x509.Certificate
 	Signers       []*x509.Certificate
+	// Compromised are the roots replaced as compromised, with the seq below which each chain's checkpoints
+	// still count (LoadCompromises).
+	Compromised []Compromise
+	// anchors holds, per chain, the lowest seq of a checkpoint of the set being verified that a root not replaced
+	// vouches for (WithAnchors).
+	anchors map[string]int64
 }
+
+// ErrCompromisedRoot is returned for a checkpoint that a root replaced as compromised vouches for and that
+// is not anchored before the replacement.
+var ErrCompromisedRoot = errors.New("audit: the checkpoint is signed under a root replaced as compromised and is not anchored before the replacement")
 
 // VerifySignature checks that a key the trust certifies for audit checkpoints at c's time signed
 // c. The key's certificate is one of the trust's signers, or c's own.
 func (t Trust) VerifySignature(c Checkpoint) error {
-	var cert *x509.Certificate
+	cert, used, err := t.signerRoot(c)
+	if err != nil {
+		return err
+	}
+	if err := t.checkAnchored(used, c); err != nil {
+		return err
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	digest := sha256.Sum256(c.signed())
+	if !ok || !ecdsa.VerifyASN1(pub, digest[:], c.Signature) {
+		return errors.New("audit: the checkpoint's signature does not verify")
+	}
+	return nil
+}
+
+// signerRoot finds the certificate of the key that signed c and the root that certifies it for audit
+// checkpoints at c's time, without checking the signature itself.
+func (t Trust) signerRoot(c Checkpoint) (cert, root *x509.Certificate, err error) {
 	for _, s := range t.Signers {
 		if pki.KeyID(s) == c.KeyID {
 			cert = s
@@ -179,15 +237,45 @@ func (t Trust) VerifySignature(c Checkpoint) error {
 		}
 	}
 	if cert == nil {
-		return fmt.Errorf("audit: no certificate for key %s", c.KeyID)
+		return nil, nil, fmt.Errorf("audit: no certificate for key %s", c.KeyID)
 	}
-	if err := pki.VerifySigner(cert, t.Intermediates, t.Root, pki.PurposeAuditCheckpoint, c.Time); err != nil {
-		return err
+	roots := t.Roots
+	if len(roots) == 0 {
+		roots = []*x509.Certificate{t.Root}
 	}
-	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	digest := sha256.Sum256(c.signed())
-	if !ok || !ecdsa.VerifyASN1(pub, digest[:], c.Signature) {
-		return errors.New("audit: the checkpoint's signature does not verify")
+	var verr error
+	for _, r := range roots {
+		if verr = pki.VerifySigner(cert, t.Intermediates, r, pki.PurposeAuditCheckpoint, c.Time); verr == nil {
+			return cert, r, nil
+		}
+	}
+	return nil, nil, verr
+}
+
+// underReplaced reports whether a root replaced as compromised certifies the key that signed c.
+func (t Trust) underReplaced(c Checkpoint) bool {
+	_, root, err := t.signerRoot(c)
+	return err == nil && slices.ContainsFunc(t.Compromised, func(k Compromise) bool { return k.Root.Equal(root) })
+}
+
+// checkAnchored refuses a checkpoint that the root replaced as compromised vouches for unless it is of a
+// seq below that of the entry that records the replacement in its chain. The signer chooses the time of a
+// checkpoint, so a time bound would not help; the seq is held by the hash chain, so that whoever holds the
+// leaked key cannot sign a checkpoint for a later head than the replacement saw.
+func (t Trust) checkAnchored(used *x509.Certificate, c Checkpoint) error {
+	for _, k := range t.Compromised {
+		if !k.Root.Equal(used) {
+			continue
+		}
+		if cut, ok := k.Cutoff[c.Chain()]; !ok || c.Seq >= cut {
+			return ErrCompromisedRoot
+		}
+		// And below every checkpoint of the set that another root vouches for: the replacement signs one at the
+		// entry that records it, and a database writer can forge entries and the cutoff row but not a checkpoint of
+		// a key it does not hold, so the bound it can raise is never above that one.
+		if a, ok := t.anchors[c.Chain()]; ok && c.Seq >= a {
+			return ErrCompromisedRoot
+		}
 	}
 	return nil
 }
@@ -212,6 +300,10 @@ func VerifyChain(ctx context.Context, db *store.DB, orgID string, trust Trust) (
 		if err != nil {
 			return err
 		}
+		if trust, err = trust.WithCompromises(ctx, tx); err != nil {
+			return err
+		}
+		trust = trust.WithAnchors(cps)
 		q, args := "SELECT min(seq) FROM audit_log WHERE org_id IS NULL", []any(nil)
 		if orgID != "" {
 			q, args = "SELECT min(seq) FROM audit_log WHERE org_id = $1", []any{orgID}

@@ -80,12 +80,13 @@ if [[ -z $all ]]; then
   fail "go list found no packages"
   finish
 fi
-# The two slowest packages are dealt as two lines each, each running its share of the tests by
-# name: internal/apisvc has so many API tests that its one run exceeded the limit of 20 minutes in
-# the nightly run without a failing test (check-store.sh splits it the same way).
+# The two slowest packages are dealt as parts, each running its share of the tests by name:
+# internal/apisvc has so many API tests that its one run exceeded the limit of 20 minutes in the
+# nightly run without a failing test (check-store.sh splits it the same way). internal/controller
+# is dealt as four parts since slice 8.15: three of its two parts ran into the limit with -race.
 SHARD_HEAVY='/internal/(controller|apisvc)(#[0-9]+/[0-9]+)?$'
 module=$(go list -m)
-list=$(sort <<<"$all" | split_expand "$module/internal/controller=2" "$module/internal/apisvc=2")
+list=$(sort <<<"$all" | split_expand "$module/internal/controller=4" "$module/internal/apisvc=2")
 mapfile -t pkgs < <(shard_select "$shard" <<<"$list")
 echo "== tests of ${#pkgs[@]} packages (shard ${shard:-all})"
 plain=()
@@ -101,8 +102,8 @@ if ((${#plain[@]} > 0)) && ! go test -race "${count[@]}" -timeout 20m "${plain[@
 fi
 # The packages that have files of their own under the rpmgrtest build tag are tested with it.
 mapfile -t tagged < <(git ls-files -z '*.go' | { xargs -0 -r grep -l '^//go:build rpmgrtest' || true; } |
-  xargs -r -n1 dirname | sort -u | sed 's#^#./#' | split_expand "./internal/controller=2" | shard_select "$shard")
-# internal/controller is dealt as two parts here too: with the tag it runs every one of its tests
+  xargs -r -n1 dirname | sort -u | sed 's#^#./#' | split_expand "./internal/controller=4" | shard_select "$shard")
+# internal/controller is dealt as four parts here too: with the tag it runs every one of its tests
 # again, which alone takes longer than the per-package limit.
 tagged_plain=()
 for pkg in "${tagged[@]}"; do
