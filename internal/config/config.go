@@ -102,11 +102,13 @@ type Controller struct {
 		HTTP  *string `yaml:"http"` // "" disables
 		Admin string  `yaml:"admin"`
 	} `yaml:"listen"`
-	Database struct {
-		Driver string `yaml:"driver"`
-		DSN    string `yaml:"dsn"`
-	} `yaml:"database"`
-	KEK KEK `yaml:"kek"`
+	Database Database `yaml:"database"`
+	KEK      KEK      `yaml:"kek"`
+	// StateDir is where the controller keeps its files outside the database: the revocation log,
+	// the node identity, the release mirror and the audit checkpoints. It is not a key of the boot
+	// file: it is the directory of a SQLite database, and /var/lib/rpmgr with PostgreSQL, where a
+	// test may set it (State).
+	StateDir string `yaml:"-"`
 	// TLS is the certificate of the public URL from files; without it, ACME obtains one.
 	TLS struct {
 		CertFile string `yaml:"cert_file"`
@@ -118,14 +120,88 @@ type Controller struct {
 }
 
 // RevocationLog is where the revocation log keeps a copy off the host (docs/10-operations.md,
-// "Backup and restore"): a directory, usually a share mounted on every controller host.
+// "Backup and restore"): a directory, usually a share mounted on every controller host, or an
+// S3-compatible bucket.
 type RevocationLog struct {
 	Sink string `yaml:"sink"` // empty for none: a single node keeps only its local log
+	// S3 is the store of an s3://<bucket>/<prefix> sink, and only of that.
+	S3 RevocationLogS3 `yaml:"s3"`
+}
+
+// RevocationLogS3 is the connection to an S3-compatible store.
+type RevocationLogS3 struct {
+	Endpoint        string `yaml:"endpoint"`         // https://host[:port]
+	Region          string `yaml:"region"`           // the signing region
+	CredentialsFile string `yaml:"credentials_file"` // access_key_id and secret_access_key, mode 0600 or 0400
+	// LockDays locks each entry in Object Lock's compliance mode for that many days, so that not
+	// even the sink's credentials can overwrite or delete it; 0 for no lock. The bucket must have
+	// Object Lock enabled.
+	LockDays int `yaml:"lock_days"`
+}
+
+// The lock period of an S3 sink, as for the object-storage audit sink (docs/04-security.md).
+const (
+	MinS3LockDays = 30
+	MaxS3LockDays = 3650
+)
+
+// S3Scheme starts the sink of an S3-compatible store.
+const S3Scheme = "s3://"
+
+// S3Sink splits an s3://<bucket>/<prefix> sink into its bucket and key prefix, which ends in a
+// slash unless it is empty. ok is false for a sink that is a directory.
+func (r RevocationLog) S3Sink() (bucket, prefix string, ok bool, err error) {
+	rest, ok := strings.CutPrefix(r.Sink, S3Scheme)
+	if !ok {
+		return "", "", false, nil
+	}
+	bucket, prefix, _ = strings.Cut(rest, "/")
+	prefix = strings.Trim(prefix, "/")
+	switch {
+	case bucket == "":
+		return "", "", true, errors.New("revocation_log.sink: an s3:// sink names a bucket")
+	case prefix == "":
+		return "", "", true, errors.New("revocation_log.sink: an s3:// sink needs a prefix that nothing else writes to, s3://<bucket>/<prefix>: " +
+			"one foreign object under it stops the shipping")
+	case strings.Contains(prefix, "//") || strings.ContainsFunc(r.Sink, func(c rune) bool { return c < 0x21 || c == 0x7f || c == '?' || c == '#' || c == '\\' }):
+		return "", "", true, errors.New("revocation_log.sink: an s3:// sink is s3://<bucket>/<prefix> and nothing else")
+	}
+	for _, seg := range strings.Split(prefix, "/") {
+		if seg == "." || seg == ".." {
+			return "", "", true, errors.New("revocation_log.sink: the prefix of an s3:// sink has no . or .. segment")
+		}
+	}
+	return bucket, prefix + "/", true, nil
 }
 
 func (r RevocationLog) check() error {
 	if r.Sink == "" {
+		if r.S3 != (RevocationLogS3{}) {
+			return errors.New("revocation_log.s3 goes with an s3:// sink")
+		}
 		return nil
+	}
+	if _, _, isS3, err := r.S3Sink(); isS3 {
+		if err != nil {
+			return err
+		}
+		u, err := url.Parse(r.S3.Endpoint)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+			return errors.New("revocation_log.s3.endpoint: want an https:// URL")
+		}
+		if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && (ip == nil || !ip.IsLoopback()) && u.Hostname() != "localhost" {
+			return errors.New("revocation_log.s3.endpoint: an http:// endpoint is allowed on a loopback address only")
+		}
+		if r.S3.Region == "" {
+			return errors.New("revocation_log.s3.region: an s3:// sink needs the region the store signs for")
+		}
+		if d := r.S3.LockDays; d != 0 && (d < MinS3LockDays || d > MaxS3LockDays) {
+			return fmt.Errorf("revocation_log.s3.lock_days %d: 0 for no lock, or %d to %d", d, MinS3LockDays, MaxS3LockDays)
+		}
+		return checkAbs("revocation_log.s3.credentials_file", r.S3.CredentialsFile)
+	}
+	if r.S3 != (RevocationLogS3{}) {
+		return errors.New("revocation_log.s3 goes with an s3:// sink only")
 	}
 	return checkAbs("revocation_log.sink", r.Sink)
 }
@@ -236,8 +312,7 @@ func (c *Controller) defaults() {
 	setDefault(&c.Listen.HTTPS, ":443")
 	setDefaultPtr(&c.Listen.HTTP, ":80")
 	setDefault(&c.Listen.Admin, "127.0.0.1:7381")
-	setDefault(&c.Database.Driver, "sqlite")
-	setDefault(&c.Database.DSN, "/var/lib/rpmgr/controller.db")
+	c.Database.defaults()
 	setDefault(&c.KEK.Source, KEKSystemdCredential)
 	if c.KEK.Source == KEKSystemdCredential {
 		setDefault(&c.KEK.Name, "rpmgr-kek")
@@ -252,15 +327,8 @@ func (c *Controller) validate() error {
 	errs := []error{checkVersion(c.Version), checkURL("public_url", c.PublicURL),
 		checkAddr("listen.https", c.Listen.HTTPS, false), checkAddr("listen.http", *c.Listen.HTTP, true),
 		checkAdmin(c.Listen.Admin), checkLog(c.Log), c.Tracing.Check(), c.RevocationLog.check()}
-	switch c.Database.Driver {
-	case "sqlite":
-		if !filepath.IsAbs(c.Database.DSN) || strings.ContainsAny(c.Database.DSN, "?#%") {
-			errs = append(errs, fmt.Errorf("database.dsn %q: want an absolute path without '?', '#' or '%%'", c.Database.DSN))
-		}
-	case "postgres":
-		errs = append(errs, errors.New("database.driver: postgres comes with Phase 2 (D57); use sqlite"))
-	default:
-		errs = append(errs, fmt.Errorf("database.driver %q: want sqlite", c.Database.Driver))
+	if err := c.Database.check(); err != nil {
+		errs = append(errs, err)
 	}
 	switch {
 	case c.TLS.CertFile == "" && c.TLS.KeyFile == "":
@@ -429,12 +497,9 @@ type AllInOne struct {
 		HTTP      *string `yaml:"http"`
 		Admin     string  `yaml:"admin"`
 	} `yaml:"listen"`
-	Database struct {
-		Driver string `yaml:"driver"`
-		DSN    string `yaml:"dsn"`
-	} `yaml:"database"`
-	KEK KEK `yaml:"kek"`
-	TLS struct {
+	Database Database `yaml:"database"`
+	KEK      KEK      `yaml:"kek"`
+	TLS      struct {
 		CertFile string `yaml:"cert_file"`
 		KeyFile  string `yaml:"key_file"`
 	} `yaml:"tls"`
@@ -453,8 +518,7 @@ func (a *AllInOne) defaults() {
 	setDefault(&a.Listen.Admin, "127.0.0.1:7381")
 	setDefault(&a.StateDir, "/var/lib/rpmgr")
 	setDefault(&a.PolicyFile, "/etc/rpmgr/policy.yaml")
-	setDefault(&a.Database.Driver, "sqlite")
-	setDefault(&a.Database.DSN, "/var/lib/rpmgr/controller.db")
+	a.Database.defaults()
 	setDefault(&a.KEK.Source, KEKSystemdCredential)
 	if a.KEK.Source == KEKSystemdCredential {
 		setDefault(&a.KEK.Name, "rpmgr-kek")
@@ -463,7 +527,11 @@ func (a *AllInOne) defaults() {
 
 func (a *AllInOne) validate() error {
 	c, g, n := a.Controller(), a.Gateway(), a.Connector()
-	return errors.Join(checkAbs("state_dir", a.StateDir), c.validate(), g.validate(), n.validate())
+	errs := []error{checkAbs("state_dir", a.StateDir), c.validate(), g.validate(), n.validate()}
+	if a.Database.Driver == "postgres" {
+		errs = append(errs, errors.New("database.driver: all-in-one runs on SQLite only for now; use sqlite, or run a controller and a gateway as separate roles"))
+	}
+	return errors.Join(errs...)
 }
 
 // Controller is the controller part of the file; its ports 443 and 80 are the gateway's.
@@ -472,7 +540,7 @@ func (a *AllInOne) Controller() Controller {
 	c.Version, c.PublicURL, c.Log, c.Tracing = a.Version, a.PublicURL, a.Log, a.Tracing
 	none := ""
 	c.Listen.HTTPS, c.Listen.HTTP, c.Listen.Admin = a.Listen.TCP, &none, a.Listen.Admin
-	c.Database.Driver, c.Database.DSN = a.Database.Driver, a.Database.DSN
+	c.Database = a.Database
 	c.KEK = a.KEK
 	c.TLS.CertFile, c.TLS.KeyFile = a.TLS.CertFile, a.TLS.KeyFile
 	c.RevocationLog = a.RevocationLog

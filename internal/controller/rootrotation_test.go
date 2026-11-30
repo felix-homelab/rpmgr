@@ -32,6 +32,7 @@ import (
 	"github.com/felix-homelab/rpmgr/internal/store/ent/auditentry"
 	"github.com/felix-homelab/rpmgr/internal/store/ent/cakey"
 	"github.com/felix-homelab/rpmgr/internal/store/ent/configrevision"
+	"github.com/felix-homelab/rpmgr/internal/store/ent/issuedcertificate"
 	"github.com/felix-homelab/rpmgr/internal/store/storetest"
 )
 
@@ -603,6 +604,10 @@ func TestDropRootAuditsWhatItOverrode(t *testing.T) {
 				active++
 			}
 		}
+		// The old root was online, so the new one being online afterwards is nothing to warn of.
+		if rs, err := controller.CARotationStatus(ctx, h.cfg, time.Now); err != nil || rs.IssuingRootOnline {
+			t.Errorf("status after the rotation of an online root: %+v, %v", rs, err)
+		}
 		if retired < 4 || active < 4 {
 			t.Errorf("%d retired and %d active keys; want the old root, intermediate and two signing keys retired, and four active", retired, active)
 		}
@@ -700,40 +705,48 @@ func TestCARotationDropNeedsItsMarker(t *testing.T) {
 	}
 }
 
-// TestDropRootForceCountsAnAgentThatNeverConnected: an enabled agent that enrolled before the switch and has no
-// session cannot have learned the new root, so it holds a --force drop back; one that enrolled after the
-// switch holds both roots and does not; and --force after the earliest date is a plain drop.
-func TestDropRootForceCountsAnAgentThatNeverConnected(t *testing.T) {
-	ctx := context.Background()
-	h, _ := initHost(t)
-	now := time.Now()
-	org := hostOrg(t, h)
-	// Enrolled three days before the switch; the connector rows are made by hand, without a session.
-	addUnseen := func(created time.Time) {
-		t.Helper()
-		db, err := store.OpenSQLite(ctx, h.db, store.SQLiteOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = db.Close() }()
-		id := ids.New("con")
-		if err := db.Client().Connector.Create().SetID(id).SetOrgID(org).SetName("con-" + strings.ToLower(id[len(id)-6:])).SetSpiffeID("spiffe://x/" + id).
-			SetPubkeySha256("00").SetEnabled(true).SetCreatedAt(created).Exec(storetest.SystemCtx(t)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := controller.NewRoot(ctx, h.cfg, "", noEnv, func() time.Time { return now }); err != nil {
+// hostLeaf records a current leaf of an agent, as the CA issued it at notBefore, in a host's database; the
+// agent's own row stays as it is.
+func hostLeaf(t *testing.T, h host, org, subjectType, id string, notBefore time.Time) {
+	t.Helper()
+	db, err := store.OpenSQLite(context.Background(), h.db, store.SQLiteOptions{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	at := func(d time.Duration) func() time.Time { return func() time.Time { return now.Add(d) } }
-	addUnseen(now.Add(2 * rotationDay)) // after the switch: holds both roots
-	if _, err := controller.DropRoot(ctx, h.cfg, true, false, at(3*rotationDay)); err != nil {
-		t.Fatalf("--force with only an agent that enrolled after the switch: %v", err)
+	defer func() { _ = db.Close() }()
+	if err := db.Client().IssuedCertificate.Create().SetID(strings.ToLower(ids.New("crt")[4:])).SetOrgID(org).SetSubjectType(issuedcertificate.SubjectType(subjectType)).
+		SetSubjectID(id).SetSpiffeID("spiffe://x/" + id).SetPubkeySha256("00").SetNotBefore(notBefore).SetNotAfter(notBefore.Add(7 * rotationDay)).
+		Exec(storetest.SystemCtx(t)); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestDropRootForceBlockedByAnAgentThatNeverConnected is the other half: enrolled before the switch.
-func TestDropRootForceBlockedByAnAgentThatNeverConnected(t *testing.T) {
+// hostRows makes an enabled connector and a gateway of a host with no session, created long ago (the connector)
+// or ahead by an admin (the gateway), and returns their IDs.
+func hostRows(t *testing.T, h host, org string, created time.Time) (con, gw string) {
+	t.Helper()
+	db, err := store.OpenSQLite(context.Background(), h.db, store.SQLiteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	sys := storetest.SystemCtx(t)
+	con = ids.New("con")
+	if err := db.Client().Connector.Create().SetID(con).SetOrgID(org).SetName("con-old").SetSpiffeID("spiffe://x/" + con).SetPubkeySha256("00").
+		SetEnabled(true).SetCreatedAt(created).Exec(sys); err != nil {
+		t.Fatal(err)
+	}
+	group := db.Client().GatewayGroup.Create().SetOrgID(org).SetName("gg").SaveX(sys).ID
+	gw = db.Client().Gateway.Create().SetOrgID(org).SetGatewayGroupID(group).SetName("gw1").SetSlot(1).SetEnabled(true).
+		SetTunnelEndpoints([]string{"gw1.example:443"}).SetSpiffeID("spiffe://x/gw1").SetCreatedAt(created).SaveX(sys).ID
+	return con, gw
+}
+
+// TestDropRootForceCountsAgentsThatEnrolledBeforeTheSwitch: an agent whose current leaf was issued in the window
+// before the switch and that has not connected since holds a --force drop back, whatever its row says: a
+// connector made long ago that enrolled again, and a gateway an admin made ahead. A leaf issued after the switch,
+// a revoked one and one from before the window do not.
+func TestDropRootForceCountsAgentsThatEnrolledBeforeTheSwitch(t *testing.T) {
 	ctx := context.Background()
 	h, _ := initHost(t)
 	now := time.Now()
@@ -741,22 +754,86 @@ func TestDropRootForceBlockedByAnAgentThatNeverConnected(t *testing.T) {
 	if _, err := controller.NewRoot(ctx, h.cfg, "", noEnv, func() time.Time { return now }); err != nil {
 		t.Fatal(err)
 	}
+	con, gw := hostRows(t, h, org, now.Add(-200*rotationDay))
+	force := func(d time.Duration) error {
+		_, err := controller.DropRoot(ctx, h.cfg, true, false, func() time.Time { return now.Add(d) })
+		return err
+	}
+	// Leaves that must not count, beside the ones that do: one outside the window, and one after the switch.
+	hostLeaf(t, h, org, "connector", con, now.Add(-100*rotationDay))
+	hostLeaf(t, h, org, "gateway", gw, now.Add(rotationDay))
+	var strag *castore.StragglersError
+	// The connector re-enrolled three days before the switch; the gateway, created ahead, enrolled two days before.
+	hostLeaf(t, h, org, "connector", con, now.Add(-3*rotationDay))
+	hostLeaf(t, h, org, "gateway", gw, now.Add(-2*rotationDay))
+	if err := force(rotationDay); !errors.As(err, &strag) || strag.N != 2 {
+		t.Fatalf("--force with a re-enrolled connector and a gateway enrolled before the switch = %v, want 2 stragglers", err)
+	}
+	// Past the earliest date --force is a plain drop, which does not count an agent not seen since the switch.
+	if err := force(38 * rotationDay); err != nil {
+		t.Fatalf("--force after the earliest date: %v", err)
+	}
+}
+
+// TestDropRootForceIgnoresLeavesThatDoNotCount: a leaf issued after the switch, a revoked or superseded one, and
+// one of an agent that was seen since the window began do not hold a --force drop back.
+func TestDropRootForceIgnoresLeavesThatDoNotCount(t *testing.T) {
+	ctx := context.Background()
+	h, _ := initHost(t)
+	now := time.Now()
+	org := hostOrg(t, h)
+	if _, err := controller.NewRoot(ctx, h.cfg, "", noEnv, func() time.Time { return now }); err != nil {
+		t.Fatal(err)
+	}
+	con, gw := hostRows(t, h, org, now.Add(-200*rotationDay))
+	hostLeaf(t, h, org, "connector", con, now.Add(rotationDay)) // after the switch
+	hostLeaf(t, h, org, "gateway", gw, now.Add(-2*rotationDay))
 	db, err := store.OpenSQLite(ctx, h.db, store.SQLiteOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := ids.New("con")
-	if err := db.Client().Connector.Create().SetID(id).SetOrgID(org).SetName("con-" + strings.ToLower(id[len(id)-6:])).SetSpiffeID("spiffe://x/" + id).
-		SetPubkeySha256("00").SetEnabled(true).SetCreatedAt(now.Add(-3 * rotationDay)).Exec(storetest.SystemCtx(t)); err != nil {
-		t.Fatal(err)
-	}
+	sys := storetest.SystemCtx(t)
+	db.Client().IssuedCertificate.Update().Where(issuedcertificate.SubjectID(gw)).SetRevokedAt(now).ExecX(sys) // revoked
 	_ = db.Close()
-	var strag *castore.StragglersError
-	if _, err := controller.DropRoot(ctx, h.cfg, true, false, func() time.Time { return now.Add(rotationDay) }); !errors.As(err, &strag) || strag.N != 1 {
-		t.Fatalf("--force with an agent that never connected = %v, want a StragglersError for 1", err)
+	if _, err := controller.DropRoot(ctx, h.cfg, true, false, func() time.Time { return now.Add(rotationDay) }); err != nil {
+		t.Fatalf("--force with no leaf that counts: %v", err)
 	}
-	// Past the earliest date --force is a plain drop, which never counts an agent that was not seen since the switch.
-	if _, err := controller.DropRoot(ctx, h.cfg, true, false, func() time.Time { return now.Add(38 * rotationDay) }); err != nil {
-		t.Fatalf("--force after the earliest date: %v", err)
+}
+
+// TestDropWipesOlderRetiredSigners: a signing key the schedule retired before the rotation chained to the old
+// root through the old intermediate and is wiped by the drop with the others, not only the keys the drop swapped.
+func TestDropWipesOlderRetiredSigners(t *testing.T) {
+	db := storetest.Migrated(t, store.SQLite)
+	e := startSessions(t, db, "0.1.0", 0)
+	leases := lease.New(db, "ctn_test", nil)
+	at := time.Now()
+	co := controller.CAOptions{DB: db, CA: e.ca, Sealer: e.sealer, Leases: leases, Now: func() time.Time { return at }}
+	run := func() {
+		t.Helper()
+		if err := runOnce(t, leases, controller.CARotation(co)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signers := func(status cakey.Status) []*ent.CAKey {
+		return e.db.Client().CAKey.Query().Where(cakey.KindIn(cakey.KindConfigSigning, cakey.KindAuditCheckpoint), cakey.StatusEQ(status)).AllX(e.sys)
+	}
+	// The schedule makes the next signing keys and then promotes them, which retires the first ones.
+	at = at.Add(pki.SignerLifetime - castore.SignerNextBefore + rotationDay)
+	run()
+	at = at.Add(castore.SignerNextBefore - castore.SignerPromoteBefore)
+	run()
+	if older := signers(cakey.StatusRetired); len(older) != 2 {
+		t.Fatalf("%d signing keys retired by the schedule, want 2", len(older))
+	}
+	e.newRootOnline(t, at)
+	at = at.Add(38 * rotationDay)
+	run()
+	if len(e.ca.Roots()) != 1 {
+		t.Fatal("the job did not drop the old root")
+	}
+	for _, r := range e.db.Client().CAKey.Query().Where(cakey.StatusEQ(cakey.StatusRetired)).AllX(e.sys) {
+		if r.KeyEnc != nil && len(*r.KeyEnc) != 0 {
+			t.Errorf("the key of the retired %s %s is still in the database", r.Kind, r.ID)
+		}
 	}
 }

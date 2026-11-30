@@ -148,7 +148,8 @@ rpmgr audit verify-export --ca-pin sha256:<base64> audit-org.jsonl
 It checks that the entries link and hash as the chain does, that every checkpoint carries a
 signature of a key your CA certified for audit checkpoints, and that nothing was removed,
 reordered or edited. After a [root rotation](pki.md#rotate-the-root), use the **old** root's pin
-for an export that spans it: the new root's pin verifies only what was signed under the new root.
+for an export that spans it: the new root's pin verifies only what was signed under the new root. An older export, or one
+that reaches back before a rotation, needs the old root's pin: keep it.
 After a root was replaced as compromised ([PKI](pki.md#the-root-if-it-leaked)) nothing links the two
 roots: an export made after it leaves out the checkpoints of the old root and verifies with the **new**
 pin; it proves the entries link and the new key's checkpoints match them, as of the replacement, and

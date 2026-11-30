@@ -195,7 +195,7 @@ func ReplaceCompromisedRoot(ctx context.Context, o CompromiseOptions) (Compromis
 		res.Warnings = append(res.Warnings, fmt.Sprintf("the audit chain %s did not verify before the replacement (%s): no checkpoint of the new key anchors it, "+
 			"and an export of it will not verify with the new pin; the audit entry of the replacement says so", chain, broken[chain]))
 	}
-	res.Warnings = append(res.Warnings, appendCheckpointLog(filepath.Join(filepath.Dir(cfg.Database.DSN), BackupCheckpoints), cps)...)
+	res.Warnings = append(res.Warnings, appendCheckpointLog(filepath.Join(cfg.State(), BackupCheckpoints), cps)...)
 	return res, nil
 }
 

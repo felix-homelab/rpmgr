@@ -1,4 +1,4 @@
-h1:+f0OhgFFxuS9KLF7XMjKzEI5xQZhftvIL4G9AkwHCH4=
+h1:9MxEjGDYrEYHTq+5XOITj4aarSrUGL5My/iouVPeq7M=
 20261009220802_baseline.sql h1:P98oQ4RhN7c+aa0SgKZ9ZRM8/T6XYO+Yd4dzlDOBvr4=
 20261013061720_agent_names_active.sql h1:pSxlk4IT2yuwmcSmLQ4GrPs6B7VaQUX7L1NcrOHzvqg=
 20261014071548_target_tls_verification.sql h1:6F+dOuC0QwNWsAQhvW7rRkPRrB/RC/OgLAL0vWfs0oY=
@@ -45,4 +45,5 @@ h1:+f0OhgFFxuS9KLF7XMjKzEI5xQZhftvIL4G9AkwHCH4=
 20261126131130_ca_keys_root_rotation.sql h1:7vbTZnHwutuQ74GDAspVI5gBy0eF3et+iv8wCuWMfgs=
 20261126150726_ca_keys_drop_after.sql h1:VKQ7kuLXPIYG3nwjE1+i2wKeEtV0FlKFqEXUuzaqXEU=
 20261127074228_ca_keys_was_offline.sql h1:9fVI4nGfwZPW0fdjg+prRfwT7bFX1ZA0tHTol8rPMMU=
-20261127133228_root_compromises.sql h1:GaRRSsRR7/3yWDSRF6rDq2jVrpEGbXzNz3xvmv7Fq6g=
+20261127081320_instance_fence.sql h1:gQAFT88e3Y11k9lB2SRmmir8mZKv91pF9h9ROb0uzwE=
+20261127133228_root_compromises.sql h1:WYYCf9gLsSyNPWx0yacMm0cP+JNJg1jjj5sUT/7x2kc=
