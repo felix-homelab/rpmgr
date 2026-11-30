@@ -600,30 +600,86 @@ successor, so no cross-certificate is made, and no agent can learn the new root 
 replacement is a **hard cut of the data plane** until every agent has re-enrolled.
 
 - **`rpmgr ca new-root --compromised`** runs on the controller host, needs the KEK, and refuses
-  while a controller runs (it takes the controller lock, like a restore). In one transaction it
-  makes a new root in the **same trust domain** with a new intermediate and new config-signing and
-  audit-checkpoint keys; sets every older CA key of every kind to `compromised` and wipes its
-  `key_enc`; marks **every issued certificate revoked** with the reason `ca_compromised`; appends
-  one revocation-log entry that names the SPKI hashes of the compromised keys, which a restore
-  applies again to the keys it names; and invalidates unused enrollment tokens. It writes, with
-  `--tokens-out <file>` (mode 0600, never overwriting), one **re-enrollment token** per connector
-  and gateway, which keeps its identity ([Tokens](#tokens)), and prints the new pin.
+  while a controller runs (it takes the controller lock, like a restore). It needs `--tokens-out`
+  and asks for a confirmation unless `--yes` is given. In one configuration transaction it makes a
+  new root in the **same trust domain** with a new intermediate and new config-signing and
+  audit-checkpoint keys; sets **every** older CA key, of any kind and status, to `compromised` and
+  wipes its `key_enc`; marks **every issued certificate** that is neither revoked nor expired
+  revoked with the reason `ca_compromised`; invalidates every unused enrollment token; mints one
+  **re-enrollment token** per connector and gateway, each bound to its agent so that it keeps its
+  identity ([Tokens](#tokens)); appends the audit entry `ca.root_compromised` to every audit chain
+  and signs a checkpoint of each with the new key ([Audit log](#audit-log)); and appends the
+  `root_compromised` markers, one per replaced root, last ([Revocation log](#revocation-log)). The
+  tokens are single-use and last 7 days unless `--token-ttl` says otherwise, at most the longest a
+  token may. They are written, with each agent's role, org, ID and name, to the new file
+  `--tokens-out` (mode 0600, never overwriting). The command prints the new pin and counts, never
+  a token. All-in-one's own gateway and connector and ephemeral connectors get none: they enroll
+  anew. It works in any state of the CA: during a root rotation, with the old root offline, and
+  with a new root that waits for the old root's signature, all of which it ends.
+- **Atomic.** The file is written inside the transaction, before the commit, and removed if the
+  transaction fails, so a file never exists without its tokens being valid, and a failed or
+  interrupted run leaves the database as it was: the old root still issues, nothing is revoked. A
+  run that was interrupted before the commit may leave the file: the next run refuses an existing
+  file, so remove it first. The marker is appended before the commit, so a failure after it leaves
+  a marker for a replacement that did not happen: a restore of a current backup refuses until the
+  command has run again ([Revocation log](#revocation-log)). The keys are sealed before the
+  transaction, and the root's row lock makes two runs take turns.
 - **Refused everywhere the controller can reach**: its own trust is the new root alone, so a
   certificate under the old chain fails on control sessions, `Enroll`, `Reauth`, the
   controller-to-controller listener and the web UI's agent endpoints, and the trust-bundle
   download holds the new root only. An agent that enrolls with the **old pin** finds no root that
-  matches it and stops.
+  matches it and stops, and its token stays unused. An agent that enrolled again holds the new
+  root alone, so a gateway refuses a connector with an old certificate and a connector refuses a
+  gateway with one.
 - **The cut.** Agents trust the old root until they re-enroll, so they cannot connect to the new
   controller and get no snapshot. Their data sessions go on while their certificates last (the
   leaf lifetime of [Leaf certificates](#leaf-certificates)) unless the operator stops the agents
   sooner; an attacker with the old key can mint identities such agents still accept until then.
   The runbook orders the steps ([10](10-operations.md#root-compromise)). Identities, routes and the
-  database stay.
-- **A restore of an older backup.** An archive made before the replacement holds the compromised
-  key as active. A restore that finds an issuer revocation naming an active CA key of the archive
-  **fails closed**: it refuses and changes nothing, and tells the operator to restore a later
-  backup, or to restore this one and run `rpmgr ca new-root --compromised` again before anything
-  connects.
+  database stay. `rpmgr ca status` warns, until each connector and gateway holds a certificate
+  that is neither revoked nor expired, how many have not enrolled again.
+- **A restore of an older backup** is refused. An archive made before the replacement holds the
+  compromised key as active; a restore that finds the `root_compromised` marker of a root the
+  archive still holds as active, in overlap or waiting **refuses and changes nothing**
+  ([Revocation log](#revocation-log)). The way back is a later backup; applying the replacement
+  again would leave the archive with no root that issues, as the new root's key is not in it.
+- **Audit checkpoints of a replaced root.** They stay verifiable **only below the replacement**: a
+  checkpoint that a replaced root vouches for counts when its seq is below that of the
+  `ca.root_compromised` entry in its chain, and is refused (`audit: the checkpoint is signed under a
+  root replaced as compromised …`) at that seq or later, and in a chain that has no such entry. The
+  signer chooses a checkpoint's time, so a time bound would bound nothing; the seq is held by the
+  hash chain. The seq is also kept in `root_compromises` ([06](06-data-model.md#pki-and-acme)), which
+  audit retention never prunes, so the rule outlives the entry; but the table is not trusted by
+  itself: a row at or after the chain's first remaining entry counts only if the chain holds an entry
+  `ca.root_compromised` at exactly that seq that names the root, the cutoff is the smallest seq of any
+  entry that names it, and a row that does not match fails every verification that needs it (a row
+  edited, raised or lowered, is found; a row deleted leaves no cutoff, which refuses everything under
+  the root). A row below the first remaining entry covers only history that retention removed. Every
+  root the run ends gets its cutoff, including one an earlier rotation retired, which the run also marks compromised so that
+  nothing under a leaked key chains to it. So whoever holds the leaked key cannot sign a checkpoint
+  for a head the replacement did not see, and what was anchored before it keeps its evidence; the
+  new key's checkpoint at the replacement's entry covers the history before it through the hash
+  chain. This holds for the verification of the chain and of an object-storage sink.
+- **An export that spans the replacement** leaves out the checkpoints of the replaced roots once a
+  checkpoint of the new key at or after the replacement's entry exists. Nothing it relies on is taken
+  on trust: it omits a checkpoint only if its signature verifies and its head hash is that of the
+  entry it names, and the anchor must match its entry as well; any checkpoint that does not match
+  stays, and the export then fails to verify. Where retention cut the chain and the checkpoint just
+  before its first entry is the old root's, that checkpoint cannot be checked against an entry that is
+  gone, so the export starts after the new key's checkpoint, which is its start. It verifies with the
+  **new pin** alone, and proves what any export proves of a chain: the entries link and hash from its
+  start, and the new key's checkpoints match them, so the history before the replacement is anchored
+  by a key that did not leak, as of the replacement (an export cut by retention proves nothing of
+  what is before its start). It proves nothing about the old checkpoints it omits; an export made
+  before the replacement verifies with the old pin and holds them. With the old pin an export made
+  after fails at the checkpoints of the new key, as no cross-certificate links the roots.
+- **A chain that does not verify** when the replacement runs is not anchored: the command verifies
+  every chain first and, for one that fails, still replaces the root (an emergency needs that) and
+  records the entry and cutoff, but signs no checkpoint of the new key over it, says so in the
+  entry's reason and in its output, and an export of that chain does not verify with the new pin.
+  The new key's checkpoint is never a blessing of a history that was rewritten. The leaked key can
+  still re-sign a history it rewrote below the replacement if it was written to before it, and the
+  checkpoints it signed then no longer match: a copy of the checkpoints in an audit sink is what shows that.
 
 ## Enrollment
 
@@ -2251,7 +2307,9 @@ Security regression tests ([12](12-testing-and-quality.md#security-testing)):
   once retention removed its first entries, from the signed checkpoint just before the first entry
   left. Every checkpoint must verify with a key the CA certified for audit checkpoints at its time,
   and must match its entry while the entry is left, so a chain rewritten under a checkpoint, or a
-  tail cut below one, is found.
+  tail cut below one, is found. The certifying root may be any the CA has had, but a root replaced
+  as compromised counts only for checkpoints below the replacement's entry in the chain
+  ([Root compromise](#root-compromise)).
 - **Phase 1 has no external sink.** Checkpoints are signed and stored in the database and in
   `/var/lib/rpmgr/audit-checkpoints.log`, which is included in every backup. Each line of the file
   carries the signer's certificate, so the file verifies with the CA's root and intermediates
@@ -2412,9 +2470,27 @@ Checkpoints prove tampering but cannot restore content, so revocations get their
 - An append-only **revocation log** records certificate revocations, API-token revocations, member
   removals and role downgrades, session revocations, and **credential supersessions** (password, MFA
   and recovery-code changes; removed shell grants and visitor grants; superseded certificate
-  serials), and, in Phase 2, **issuer revocations**: one entry that names the public-key hashes of
-  the CA keys replaced as compromised ([Root compromise](#root-compromise)), and the marker
-  `root_offline` of [Offline root CA](#offline-root-ca).
+  serials), and, in Phase 2, the **markers of a root change**, each of which names a root by the
+  SHA-256 hash of its public key: `root_offline` ([Offline root CA](#offline-root-ca)),
+  `root_switched` (issuing moved to a new root, and which) and `root_dropped` (the old root left the
+  bundle) of a [Root rotation](#root-rotation), and `root_compromised`, the issuer revocation of a
+  [Root compromise](#root-compromise), which names the replaced root and the root that replaces it.
+- **A marker is appended last in the transaction that changes the root, and the change waits for
+  it.** Unlike a revocation, which never waits, a switch, a drop or a replacement that cannot write
+  its marker is not made: the marker is what lets a restore refuse an older archive. If the commit
+  fails after the append the marker stays, and a restore refuses an archive that is still current
+  until the command is run again; that is the safe way to be wrong.
+- **A restore refuses an archive older than such a marker** and changes nothing. The archive is
+  older when its database, or the archive's own copy of the log, still holds the named root as it
+  was before the change: a root that issues (`root_switched`), a root that issues or sits in the
+  bundle (`root_dropped`, `root_compromised`). It is refused, not repaired, because applying the
+  change again needs keys that the archive does not hold (the new root), and an archive that issues
+  under a root that agents dropped, or under a compromised one, is worse than a restore that fails.
+  The restore names the marker and the root, and says to restore a later backup. The markers come
+  from the archive's log, from this host's own `revocations.log` **whatever logs were given with
+  `--revocation-log`** (a marker not shipped to a sink yet is in it), and from those logs. A restore on
+  another host that has none of the log cannot know of a change: destroy the backups from before a
+  replacement of the root, as for a drop.
 - **Security actions never wait for the log.** A revocation is committed and enforced immediately.
   Its entry is appended in the revoking transaction, before the commit, so a crash cannot commit a
   revocation without its entry; an append that fails is reported and does not stop the revocation.

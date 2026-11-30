@@ -45,8 +45,9 @@ func (CAKey) Fields() []ent.Field {
 		field.Time("not_before"),
 		field.Time("not_after"),
 		// status: a root in the overlap of a rotation is "overlap": still in the trust bundle, no longer
-		// issuing (docs/04-security.md, "Root rotation"); the drop makes it retired.
-		field.Enum("status").Values("next", "active", "retired", "overlap"),
+		// issuing (docs/04-security.md, "Root rotation"); the drop makes it retired. A key replaced as
+		// compromised is "compromised", with its key wiped ("Root compromise").
+		field.Enum("status").Values("next", "active", "retired", "overlap", "compromised"),
 		// cross_certificate is the certificate the old root signed for this key during a root rotation:
 		// the cross-certificate X on the new root's row, Y on the new intermediate's row.
 		field.Bytes("cross_certificate").Optional(),
@@ -152,6 +153,39 @@ func (RevokedIdentity) Interceptors() []ent.Interceptor {
 
 // Hooks scope every mutation to the scope's org.
 func (RevokedIdentity) Hooks() []ent.Hook { return []ent.Hook{orgMutationHook} }
+
+// RootCompromise records, for a root replaced as compromised and for each audit chain, the seq of the audit
+// entry that records the replacement (docs/04-security.md, "Root compromise"): a checkpoint that root vouches
+// for counts only below it. The audit entry is the audited record; this row is its copy that audit retention
+// never prunes, so the rule outlives the entry.
+type RootCompromise struct{ ent.Schema }
+
+// Annotations name the table as docs/06-data-model.md does.
+func (RootCompromise) Annotations() []schema.Annotation {
+	return []schema.Annotation{entsql.Annotation{Table: "root_compromises"}}
+}
+
+// Mixin makes root compromises usable in the system scope only.
+func (RootCompromise) Mixin() []ent.Mixin { return []ent.Mixin{SystemMixin{}} }
+
+// Fields of a root compromise; chain is an org ID or "instance", root_hash the SHA-256 of the root's public key.
+func (RootCompromise) Fields() []ent.Field {
+	return []ent.Field{
+		idField("rcp"),
+		field.String("chain").NotEmpty().Immutable(),
+		field.String("root_hash").NotEmpty().Immutable(),
+		field.Int64("seq").Positive().Immutable(),
+		field.Time("created_at").Immutable().Default(time.Now),
+	}
+}
+
+// Indexes: one cutoff per root and chain.
+func (RootCompromise) Indexes() []ent.Index {
+	return []ent.Index{index.Fields("chain", "root_hash").Unique()}
+}
+
+// Policy denies every query and mutation without a scope.
+func (RootCompromise) Policy() ent.Policy { return scopePolicy() }
 
 // RevokedSerial records a certificate revoked after the backup a restore came from, which the
 // restored issued_certificates does not hold: the restore keeps it on the deny-list until it

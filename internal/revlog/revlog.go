@@ -40,6 +40,12 @@ const (
 	// Subject is the SHA-256 of the root's public key, hexadecimal; Detail is the KEK that sealed
 	// its key. A restore sets key_enc of that root to null again.
 	RootOffline Kind = "root_offline"
+	// The markers of a root change (docs/04-security.md, "Revocation log"). Each names a root by the
+	// SHA-256 of its public key, hexadecimal, and a restore refuses an archive in which that root
+	// is still in the state the change ended.
+	RootSwitched    Kind = "root_switched"    // Subject: the old root, which stopped issuing; Detail: the new root
+	RootDropped     Kind = "root_dropped"     // Subject: the old root, which left the trust bundle
+	RootCompromised Kind = "root_compromised" // Subject: the replaced root; Detail: its replacement
 )
 
 // What a CredentialSuperseded entry's Detail names.
@@ -51,7 +57,8 @@ const (
 
 var kinds = map[Kind]bool{CertificateRevoked: true, IdentityRevoked: true, CertificateSuperseded: true,
 	APITokenRevoked: true, SessionRevoked: true, MemberRemoved: true, RoleDowngraded: true,
-	InstanceAdminRevoked: true, CredentialSuperseded: true, GrantRemoved: true, RootOffline: true}
+	InstanceAdminRevoked: true, CredentialSuperseded: true, GrantRemoved: true, RootOffline: true,
+	RootSwitched: true, RootDropped: true, RootCompromised: true}
 
 // Valid reports whether k is one of the kinds above.
 func (k Kind) Valid() bool { return kinds[k] }
@@ -227,6 +234,16 @@ func tail(f *os.File) (*Entry, int64, error) {
 // numbers from 1 without gaps, each entry's hash, and each link to the previous entry. An
 // incomplete last line, which an interrupted append leaves, is ignored.
 func Read(path string) ([]Entry, error) {
+	out, err := ReadPrefix(path)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ReadPrefix is Read that also returns, with the error, the entries before the first line that does not
+// verify, so that a caller can use what is proven when a log is broken further on.
+func ReadPrefix(path string) ([]Entry, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the configured state directory or a restore's input
 	if err != nil {
 		return nil, err
@@ -241,25 +258,25 @@ func Read(path string) ([]Entry, error) {
 			return out, nil // a line without its newline was never acknowledged
 		}
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		var e Entry
 		if err := json.Unmarshal(line, &e); err != nil {
-			return nil, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
+			return out, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
 		}
 		h, err := e.hash()
 		switch {
 		case err != nil:
-			return nil, err
+			return out, err
 		case e.Seq != uint64(n): //nolint:gosec // G115: n counts from 1
-			return nil, fmt.Errorf("%w: line %d has sequence number %d", ErrBroken, n, e.Seq)
+			return out, fmt.Errorf("%w: line %d has sequence number %d", ErrBroken, n, e.Seq)
 		case e.Prev != prev:
-			return nil, fmt.Errorf("%w: line %d does not follow line %d", ErrBroken, n, n-1)
+			return out, fmt.Errorf("%w: line %d does not follow line %d", ErrBroken, n, n-1)
 		case e.Hash != h:
-			return nil, fmt.Errorf("%w: line %d was altered", ErrBroken, n)
+			return out, fmt.Errorf("%w: line %d was altered", ErrBroken, n)
 		}
 		if err := e.check(); err != nil {
-			return nil, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
+			return out, fmt.Errorf("%w: line %d: %w", ErrBroken, n, err)
 		}
 		prev = e.Hash
 		out = append(out, e)

@@ -983,13 +983,14 @@ service that still runs the previous binary, with the command that restarts it.
   - all sessions and every **enrollment token** from the backup that can still be used are
     invalidated (a token consumed after the backup would otherwise become usable again). [R] So are
     unused password-reset links and open invitations, which are one-time credentials too.
-  - **a backup from before a root rotation** brings the old root back as the issuing root, and
-    agents that dropped it no longer trust it: restoring one from before the switch makes the old
-    root issue again, and one from before the drop puts the old root back in the bundle, which the
-    agents dropped. The restore does not refuse or warn of this: rotate the root again after such a
-    restore, or re-enroll every agent, and take a new backup at once after a rotation. A restore also
-    puts back the keys a drop wiped, and every backup taken before the drop still holds them:
-    destroy those backups once the drop is done.
+  - **a backup from before a root change** is refused: one from before the switch would make the
+    old root issue again, one from before the drop would put it back in the bundle that agents have
+    dropped it from, and one from before a compromise replacement would bring the compromised root
+    back. The revocation log's markers `root_switched`, `root_dropped` and `root_compromised` tell
+    ([04](04-security.md#revocation-log)); the restore names the root and changes nothing. Restore a
+    later backup, and take one at once after a rotation. A restore also puts back the keys a drop
+    wiped, and every backup taken before the drop still holds them: destroy those backups once the
+    drop is done.
   - agents enrolled after the backup are unknown and must re-enroll. An agent that renewed its
     certificate after the backup keeps its control session, but `Renew` and `Reauth` refuse a
     certificate the restored database does not record
@@ -1007,9 +1008,8 @@ service that still runs the previous binary, with the command that restarts it.
   a replica that may have a backlog [D181](14-open-decisions.md#engineering): the restore needs a
   log of it among the `--revocation-log` it was given, reaching what the sink holds of it, or fails
   closed. The backlog columns are up to one heartbeat old, so a node whose row lacks `stopped_clean`
-  counts the same way. A restore also **refuses** an archive in which an active CA key is named by
-  an issuer revocation ([04](04-security.md#root-compromise)), and restores a root's `root_offline`
-  marker by setting its `key_enc` to null. Without a sink, a single node's whole log is not off the
+  counts the same way. A restore also **refuses** an archive older than a marker of a root change
+  (above), and restores a root's `root_offline` marker by setting its `key_enc` to null. Without a sink, a single node's whole log is not off the
   host, so a restore without that log fails closed too; so does a log entry of a kind the restoring
   version does not know. The entries of every reachable log are merged and re-applied all the same.
   Then all API tokens and service accounts are suspended, all sessions invalidated, every user must
@@ -1584,19 +1584,38 @@ Each runbook: **symptoms → steps → done when**.
   1. Stop the gateways and connectors that you can reach, to end the exposure now rather than
      when their certificates expire ([04](04-security.md#root-compromise)). Public traffic stops
      with the gateways; that is the cost.
-  2. Stop every controller, then run `rpmgr ca new-root --compromised --tokens-out <file>` on the
-     controller host. It makes a new root in the **same trust domain**, new intermediate and
-     signing keys, marks every older CA key compromised and every certificate revoked, and writes
-     one re-enrollment token per connector and gateway to the file (mode 0600, never overwriting).
-     It prints the new `--ca-pin`.
-  3. Start the controller. It trusts the new root alone.
-  4. Re-enroll **every** agent with `rpmgr enroll --controller <url> --ca-pin <new pin>
-     --token-file <its token> --replace`, gateways first. An agent given the old pin finds no
-     matching root and stops. Identities and routes are kept.
+  2. Stop the controller (these `ca` commands work on a SQLite controller only in this phase), then
+     run `rpmgr ca new-root --compromised --tokens-out <file>` on the controller host; it asks for a
+     confirmation (`--yes` skips it) and refuses while a controller runs. It makes a new root in the **same trust domain**, new intermediate and signing keys,
+     marks every older CA key compromised (wiping its key) and every certificate revoked,
+     invalidates the unused enrollment tokens, and writes one re-enrollment token per connector and
+     gateway to the file (mode 0600, never overwriting; `--token-ttl` sets how long they last).
+     All-in-one's own gateway and connector, and ephemeral connectors, get none: an ephemeral
+     connector needs a new enrollment token. It prints the new
+     `--ca-pin` and never a token. If it fails, nothing changed and the file is gone: run it again
+     (an interrupted run may have left the file, which a new run refuses to overwrite: remove it).
+  3. Start the controller. It trusts the new root alone. `rpmgr ca status` warns, with the IDs,
+     until every connector and gateway holds a certificate that is neither revoked nor expired.
+  4. Re-enroll **every** agent, gateways first, with its own line of the file: the line is
+     `role`, org, ID, name and token, separated by tabs, and `--token-file` takes the token alone,
+     so write each agent's token to a file of mode 0600 on its host, for example with
+     `awk -F'\t' '$3 == "<id>" { printf "%s", $5 }' <file> > <its token file>`, then run
+     `rpmgr enroll --controller <url> --ca-pin <new pin> --token-file <its token file> --replace`
+     there. An agent given the old pin finds no matching root and stops, and its token stays
+     unused. A token works once; the agent keeps its identity and routes. Delete the tokens file,
+     and the token files, when every agent has enrolled.
   5. Investigate how the KEK and database were exposed, and rotate the KEK.
-  Backups from before the command trust the old root: a restore of one **refuses**, because the
-  issuer revocation names a key that is active in it; use a later backup, or restore it and run the
-  command again before anything connects ([04](04-security.md#root-compromise)).
+  Backups from before the command trust the old root: a restore of one **refuses** and changes
+  nothing, because the revocation log's `root_compromised` marker names a root that is active in
+  it; use a backup taken after the command ([04](04-security.md#root-compromise)). Take one at once.
+  The refusal reads this host's own `revocations.log` whatever `--revocation-log` names. If that
+  log exists but cannot be read or verified, the restore reads the markers of the part that
+  verifies and **stops** when none of them refuses, with nothing replaced: repair the log, or move
+  it aside on purpose, which is your explicit choice to restore without knowing of the root changes
+  since the backup. A restore on another host that has none of the log cannot know: **destroy the backups from before the
+  command**, as for a drop. Audit checkpoints signed before the command count only below the entry
+  that records it; an export made after it verifies with the new pin alone
+  ([04](04-security.md#root-compromise)).
 - **Done when**: no agent presents a certificate from the old root, and every agent has re-enrolled
   (`rpmgr ca status` lists none).
 
