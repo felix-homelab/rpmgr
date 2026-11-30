@@ -69,7 +69,7 @@ describe("Pki", () => {
     const region = await keysRegion();
     expect(await region.findByText("CN=rpmgr root 2")).toBeTruthy();
     const rows = region.getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell").map((c) => c.textContent));
-    expect(rows.map((r) => [r[1], r[2]])).toEqual([["Active", "CN=rpmgr root 2"], ["Compromised", "CN=rpmgr root"]]);
+    expect(rows.map((r) => [r[1], r[2]])).toEqual([["Active", "CN=rpmgr root 2"], ["Replaced as compromised", "CN=rpmgr root"]]);
   });
 
   it("shows the trust domain, the root's pin and every key with its state", async () => {
