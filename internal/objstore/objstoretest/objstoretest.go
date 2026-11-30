@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,10 @@ type Server struct {
 	NoEnforce bool
 	// NoVersions makes the store answer without a version ID, as an unversioned bucket does.
 	NoVersions bool
+	// DenyListVersions and DenyGetVersion make the credentials lack s3:ListBucketVersions and
+	// s3:GetObjectVersion: the store answers 403 AccessDenied to a listing of versions, or to a read
+	// of a version by ID.
+	DenyListVersions, DenyGetVersion bool
 	// Fault, if set, is asked about every request: a status other than 0 is the answer without
 	// the request taking effect, and a delay holds the request that long first.
 	Fault func(method, key string) (status int, delay time.Duration)
@@ -58,8 +63,10 @@ type Server struct {
 	srv  *httptest.Server
 	mu   sync.Mutex
 	objs map[string]*object
-	log  []string
-	seq  int
+	// history holds every version of a key, a delete marker included, oldest first.
+	history map[string][]*object
+	log     []string
+	seq     int
 
 	listings int
 }
@@ -70,12 +77,14 @@ type object struct {
 	locked  bool
 	// mode and retain are the lock headers of the write.
 	mode, retain string
+	marker       bool // a delete marker
+	modified     time.Time
 }
 
 // New starts a store that closes with the test.
 func New(t testing.TB) *Server {
 	t.Helper()
-	s := &Server{objs: map[string]*object{}}
+	s := &Server{objs: map[string]*object{}, history: map[string][]*object{}}
 	s.srv = httptest.NewServer(s)
 	t.Cleanup(s.srv.Close)
 	s.URL = s.srv.URL
@@ -123,7 +132,47 @@ func (s *Server) Keys() []string {
 func (s *Server) Tamper(key string, body []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.objs[key] = &object{body: body, version: "tampered"}
+	s.addVersion(key, &object{body: body, version: "tampered"})
+}
+
+// addVersion makes o the current version of key and the newest of its history. The clock of the
+// store advances one second a version, so that the order of the history is not a tie.
+func (s *Server) addVersion(key string, o *object) {
+	s.seq++
+	o.modified = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(s.seq) * time.Second)
+	s.history[key] = append(s.history[key], o)
+	if o.marker {
+		delete(s.objs, key)
+		return
+	}
+	s.objs[key] = o
+}
+
+// Overwrite writes body under key as a plain PUT does, without a lock: it becomes the current
+// version, and the earlier versions stay. A bucket with Object Lock accepts it.
+func (s *Server) Overwrite(key string, body []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addVersion(key, &object{body: body, version: "w" + strconv.Itoa(s.seq+1)})
+}
+
+// Hide deletes key without a version ID, as a plain DELETE does in a versioned bucket: a delete
+// marker becomes the current version, and the earlier versions stay.
+func (s *Server) Hide(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addVersion(key, &object{version: "m" + strconv.Itoa(s.seq+1), marker: true})
+}
+
+// Versions returns the IDs of the versions of key, oldest first, delete markers included.
+func (s *Server) Versions(key string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, o := range s.history[key] {
+		out = append(out, o.version)
+	}
+	return out
 }
 
 // Remove deletes key behind the store's back.
@@ -131,6 +180,7 @@ func (s *Server) Remove(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.objs, key)
+	s.addVersion(key, &object{version: "m" + strconv.Itoa(s.seq+1), marker: true})
 }
 
 // Requests returns the requests so far as "METHOD key".
@@ -199,6 +249,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.list(w, r)
 			return
 		}
+		if id := r.URL.Query().Get("versionId"); id != "" {
+			s.getVersion(w, key, id)
+			return
+		}
 		o, ok := s.objs[key]
 		if !ok {
 			xmlError(w, http.StatusNotFound, "NoSuchKey", "no such key")
@@ -213,6 +267,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if ok && r.URL.Query().Get("versionId") != "" {
 			delete(s.objs, key)
+			s.dropVersion(key, r.URL.Query().Get("versionId"))
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:
@@ -249,18 +304,115 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, key string) {
 		xmlError(w, http.StatusPreconditionFailed, "PreconditionFailed", "the key exists")
 		return
 	}
-	s.seq++
-	v := "v" + strconv.Itoa(s.seq)
-	s.objs[key] = &object{body: body, version: v, locked: lock, mode: r.Header.Get("X-Amz-Object-Lock-Mode"),
-		retain: r.Header.Get("X-Amz-Object-Lock-Retain-Until-Date")}
+	v := "v" + strconv.Itoa(s.seq+1)
+	s.addVersion(key, &object{body: body, version: v, locked: lock, mode: r.Header.Get("X-Amz-Object-Lock-Mode"),
+		retain: r.Header.Get("X-Amz-Object-Lock-Retain-Until-Date")})
 	if !s.NoVersions {
 		w.Header().Set("X-Amz-Version-Id", v)
 	}
 	w.WriteHeader(http.StatusOK)
 }
 
+func (s *Server) dropVersion(key, id string) {
+	h := s.history[key]
+	for i, o := range h {
+		if o.version == id {
+			s.history[key] = append(h[:i:i], h[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *Server) getVersion(w http.ResponseWriter, key, id string) {
+	if s.DenyGetVersion {
+		xmlError(w, http.StatusForbidden, "AccessDenied", "not allowed to perform s3:GetObjectVersion")
+		return
+	}
+	for _, o := range s.history[key] {
+		if o.version != id {
+			continue
+		}
+		if o.marker {
+			xmlError(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "the version is a delete marker")
+			return
+		}
+		_, _ = w.Write(o.body)
+		return
+	}
+	xmlError(w, http.StatusNotFound, "NoSuchVersion", "no such version")
+}
+
+// listVersions answers GET ?versions: the keys in order and, within a key, the newest version first,
+// as S3 does, with versions and delete markers interleaved. The markers say where to go on.
+func (s *Server) listVersions(w http.ResponseWriter, q url.Values) {
+	if s.DenyListVersions {
+		xmlError(w, http.StatusForbidden, "AccessDenied", "not allowed to perform s3:ListBucketVersions")
+		return
+	}
+	max, _ := strconv.Atoi(q.Get("max-keys"))
+	if max <= 0 {
+		max = 1000
+	}
+	keyMarker, idMarker := q.Get("key-marker"), q.Get("version-id-marker")
+	var keys []string
+	for k := range s.history {
+		if strings.HasPrefix(k, q.Get("prefix")) && k >= keyMarker {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	type item struct {
+		key string
+		o   *object
+		// latest is set on the newest version of the key.
+		latest bool
+	}
+	var items []item
+	skipping := idMarker != ""
+	for _, k := range keys {
+		h := s.history[k]
+		for i := len(h) - 1; i >= 0; i-- {
+			if k == keyMarker && skipping {
+				if h[i].version == idMarker {
+					skipping = false
+				}
+				continue
+			}
+			if k == keyMarker && idMarker == "" && keyMarker != "" {
+				continue // a key marker alone resumes after the key
+			}
+			items = append(items, item{k, h[i], i == len(h)-1})
+		}
+	}
+	var b strings.Builder
+	b.WriteString("<ListVersionsResult>")
+	truncated := len(items) > max
+	if truncated {
+		items = items[:max]
+	}
+	fmt.Fprintf(&b, "<IsTruncated>%v</IsTruncated>", truncated)
+	if truncated {
+		last := items[len(items)-1]
+		fmt.Fprintf(&b, "<NextKeyMarker>%s</NextKeyMarker><NextVersionIdMarker>%s</NextVersionIdMarker>", last.key, last.o.version)
+	}
+	for _, it := range items {
+		tag := "Version"
+		if it.o.marker {
+			tag = "DeleteMarker"
+		}
+		fmt.Fprintf(&b, "<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%v</IsLatest><LastModified>%s</LastModified></%s>",
+			tag, it.key, it.o.version, it.latest, it.o.modified.Format(time.RFC3339), tag)
+	}
+	b.WriteString("</ListVersionsResult>")
+	_, _ = io.WriteString(w, b.String())
+}
+
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if _, ok := q["versions"]; ok {
+		s.listVersions(w, q)
+		return
+	}
 	max, _ := strconv.Atoi(q.Get("max-keys"))
 	if max <= 0 {
 		max = 1000
